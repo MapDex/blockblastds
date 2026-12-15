@@ -96,10 +96,10 @@ Key VRAM facts from the Backgrounds tutorial:
   **COMBO**.  There is no header strip or corner label over the board; the
   board itself starts 24 px from the top and is vertically centred with its
   frame.
-- Value sizes: SCORE uses the 20 px font when a value fits (auto-shrinks to
-  16 px or 12 px for very long scores).  BEST uses the smaller 16 px font (or
-  12 px for very long bests) so its numbers stay inside the card.  COMBO uses
-  the 16 px font so the counter sits comfortably inside its window.
+- Value sizes: SCORE and BEST both use the same 16 px font (auto-shrinking to
+  12 px for very long values) so their numbers stay inside the cards and read
+  as a matched pair.  COMBO uses the 16 px font so the counter sits
+  comfortably inside its window.
 
 ### Bottom screen - 16bpp direct colour, single-buffered
 
@@ -159,8 +159,8 @@ The UI uses an anti-aliased proportional font baked from **DejaVu Sans Bold**
 (`tools/gen_font.py`) in four pixel sizes:
 
 - 12 px — small labels/hints
-- 16 px — body, buttons, best/combo values
-- 20 px — score value, title-screen best line, centred `TOUCH TO PLAY`
+- 16 px - body, buttons, score/best/combo values
+- 20 px - title-screen best line, centred `TOUCH TO PLAY`
 - 28 px — title-screen logo, praise banners, PAUSED / GAME OVER
 
 Both screens now use 16bpp direct colour, so every glyph coverage mask is

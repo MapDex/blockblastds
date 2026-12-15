@@ -1006,19 +1006,19 @@ static void top_draw_hud(App *a, u16 *fb)
     u16 muted = rgb555(140, 156, 220);
     u16 yellow = rgb555(250, 214, 92);
 
-    static const int valueFonts[] = { BB_FONT_MEDIUM, BB_FONT_BODY, BB_FONT_SMALL };
+    // Score and best use the same 16 px value size (auto-shrinking to 12 px
+    // for very long numbers) so the two cards read as a matched pair.
+    static const int valueFonts[] = { BB_FONT_BODY, BB_FONT_SMALL };
 
-    // Score ticker (fit the widest 6-digit values inside the 82px card).
+    // Score ticker.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->scoreDisp);
-    int vf = fit_font(tmp, PANEL_W - 8, valueFonts, 3);
-    int sy = PANEL_SCORE_Y + (vf == BB_FONT_MEDIUM ? 19 : (vf == BB_FONT_BODY ? 21 : 23));
+    int vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
+    int sy = PANEL_SCORE_Y + (vf == BB_FONT_BODY ? 18 : 20);
     text_top_shadow(fb, tmp, pcx, sy, vf, white, shadow, 1);
 
-    // Best score: slightly smaller than the score so long values stay inside
-    // the card.  It pulses gold while a new best is being celebrated.
-    static const int bestFonts[] = { BB_FONT_BODY, BB_FONT_SMALL };
+    // Best score.  It pulses gold while a new best is being celebrated.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->g.best);
-    vf = fit_font(tmp, PANEL_W - 10, bestFonts, 2);
+    vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
     sy = PANEL_BEST_Y + (vf == BB_FONT_BODY ? 18 : 20);
     u16 bestCol = yellow;
     if (a->newBest) {
