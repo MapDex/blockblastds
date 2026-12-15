@@ -1212,9 +1212,10 @@ static void top_draw_hud(App *a, u16 *fb)
     text_top_shadow(fb, tmp, pcx, sy, vf, white, shadow, 1);
 
     // Best score.  It pulses gold while a new best is being celebrated.
+    // Sit a few pixels lower in the card, matching the score value offset.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->g.best);
     vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
-    sy = PANEL_BEST_Y + (vf == BB_FONT_BODY ? 18 : 20);
+    sy = PANEL_BEST_Y + (vf == BB_FONT_BODY ? 22 : 24);
     u16 bestCol = yellow;
     if (a->newBest) {
         fx_t p = sin_clock(a->time, FX(1.592f), 0);       // sin(time*10)
@@ -1925,7 +1926,7 @@ static void draw_top(App *a, u16 *fb)
             restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
                              PANEL_SCORE_Y + 20, PANEL_W - 4, PANEL_SCORE_H - 22);
             restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
-                             PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 22);
+                             PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 20);
             restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
                              PANEL_COMBO_Y + 22, PANEL_W - 4, PANEL_COMBO_H - 24);
         }
