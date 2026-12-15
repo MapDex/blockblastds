@@ -494,7 +494,7 @@ static void update_over(const InputState *in)
         }
     }
 
-    if (app.overT <= FX(1.4f))
+    if (app.overT <= GAMEOVER_UI_TIME)
         return;
 
     bool touched = in->touchDown;

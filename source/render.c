@@ -1593,7 +1593,7 @@ static void top_draw_gameover_ui(App *a, u16 *fb)
     top_draw_fps(fb, a);
     s_fpsBoxDrawn = a->showFps;
 
-    if (a->overT <= FX(1.2f))
+    if (a->overT <= GAMEOVER_UI_TIME)
         return;
 
     const int pcx = TOP_W / 2;
@@ -2023,11 +2023,12 @@ static int s_botPrevSel;
 static void bot_draw_gameover_ui(App *a, u16 *fb)
 {
     // Blur dissolve is driven by render_frame(); the bottom screen shows only
-    // the blurred playfield until the PLAY AGAIN button appears at 1.4 s.
+    // the blurred playfield until the shared game-over UI time, when the
+    // PLAY AGAIN button appears in the same frame as the top GAME OVER panel.
     if (a->overT < OVER_FADE_TIME)
         return;
 
-    if (a->overT > FX(1.4f) && !s_overBotUiDrawn) {
+    if (a->overT > GAMEOVER_UI_TIME && !s_overBotUiDrawn) {
         draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
                       "PLAY AGAIN", "A", true);
         text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,

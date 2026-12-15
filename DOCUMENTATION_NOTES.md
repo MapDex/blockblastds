@@ -201,8 +201,10 @@ Key VRAM facts from the Backgrounds tutorial:
   about one screen copy spread over ~45 frames instead of full-screen blends.
   After the dissolve, top game-over text boxes (and the pulsing `NEW BEST!`
   line) are restored from the top target before redrawing.  The bottom screen
-  shows only the blurred playfield until the PLAY AGAIN button and its hint
-  appear once at 1.4 s; there is no pre-game-over "no pieces fit" message.
+  shows only the blurred playfield until the shared `GAMEOVER_UI_TIME` (1.2 s),
+  when the top GAME OVER panel and bottom PLAY AGAIN button + hint appear in
+  the same frame (input is enabled at the same time); there is no
+  pre-game-over "no pieces fit" message.
   Game-over rendering does not touch the normal-play dirty-region state, which
   is reset so the next run starts from a full template refresh.
 

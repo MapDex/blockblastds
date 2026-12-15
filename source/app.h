@@ -174,4 +174,8 @@ typedef struct {
 // DSi mode also requests the 134 MHz ARM9 clock for extra rendering headroom.
 #define FRAME_DT    (FX_ONE / 60)
 
+// Time after game over (seconds, Q16) when the top GAME OVER panel and the
+// bottom PLAY AGAIN button appear together.
+#define GAMEOVER_UI_TIME FX(1.2f)
+
 #endif
