@@ -5,6 +5,13 @@ Block Blast DS by MapDex is distributed under the zlib license (see
 third-party projects.  Their licenses apply to their respective components;
 nothing here changes the license of the game's own source code.
 
+## Original project
+
+- **Block Blast 3DS** by TheFilip - https://github.com/TheFilipcom4607/BlockBlast-3DS
+  - License: zlib (see `LICENSE`).
+  - Block Blast DS is based on this project: its core rules, scoring, piece
+    set, and sound design originate from Block Blast 3DS.
+
 ## BlocksDS SDK and libraries
 
 - **BlocksDS** — https://github.com/blocksds/sdk (codeberg.org/blocksds/sdk)

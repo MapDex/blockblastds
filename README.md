@@ -1,7 +1,9 @@
 # Block Blast DS
 
-A native Nintendo DS block-puzzle game by **MapDex**, built with
-**BlocksDS / libnds** and **Maxmod** and a native 2D bitmap renderer.
+A native Nintendo DS block-puzzle game by **MapDex**, based on
+**[Block Blast 3DS](https://github.com/TheFilipcom4607/BlockBlast-3DS)** by
+**TheFilip** (zlib license), rebuilt with **BlocksDS / libnds** and **Maxmod**
+and a native 2D bitmap renderer.
 
 Two 256×192 screens, 60 FPS, smooth UI text, drag-and-drop placement,
 line-clear particles, sound effects, and robust FAT saving on DS SD cards and
@@ -224,7 +226,10 @@ BlockBlast-DS/
 
 ## Author and license
 
-**Block Blast DS** — game design, code, renderer, audio, tools and UI by
+**Block Blast DS** by **MapDex**, based on
+**[Block Blast 3DS](https://github.com/TheFilipcom4607/BlockBlast-3DS)** by
+**TheFilip**.  Game rules, scoring, piece set and sound design originate from
+the original project; Nintendo DS code, renderer, audio tools and UI are by
 **MapDex**.
 
 Built with **[BlocksDS](https://github.com/blocksds/sdk)** and the
