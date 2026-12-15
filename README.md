@@ -88,6 +88,17 @@ DLDI flashcards.
 | Y (pause) | Save & Quit |
 | Touch buttons | Title: Touch to Play; Pause: Resume / Restart / Popups / Save & Quit; Game Over: Play Again |
 
+## Popup texts
+
+The floating popup texts are the extra words/numbers that appear over the board during play:
+
+- Line-clear praise banners: `GREAT!`, `AMAZING!`, `UNSTOPPABLE!`, `ALL CLEAR!`
+- Combo banner text: `COMBO X2`, `COMBO X3`, …
+- Score popups: `+104`, `+300`, …
+- `NEW BEST!`
+
+They are **ON by default**. You can turn them **OFF** in the Pause menu by pressing **L** or tapping the **`POPUPS: ON/OFF`** button. Turning popups off removes only these text overlays; particles, cell flashes, screen shake, sounds and the COMBO counter card keep working normally.
+
 ## Scoring
 
 | Event | Points |

@@ -2463,7 +2463,7 @@ static void draw_bottom(App *a, u16 *fb)
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H,
                       a->popupsOn ? "POPUPS: ON" : "POPUPS: OFF", "L", false);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(3), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
-        text_bot(fb, "START: RESUME   L: POPUPS", BOT_W / 2, 168,
+        text_bot(fb, "START: RESUME", BOT_W / 2, 168,
                  BB_FONT_SMALL, s_p_hint, 1);
         return;
     }
