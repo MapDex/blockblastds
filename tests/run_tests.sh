@@ -103,6 +103,15 @@ def colorful(im, lo=90):
             c += 1
     return c
 
+def lit(im, thr=330):
+    # Any text colour in the launch prompt (even the dim blink phase) has a
+    # channel sum well above the dark navy background gradient.
+    c = 0
+    for r, g, b in im.getdata():
+        if r + g + b > thr:
+            c += 1
+    return c
+
 def board_colorful(im):
     # Physical board pixels are at (12..156, 24..168) on the 256x192 top LCD;
     # the emulator screenshot is 2x, so map to screenshot coordinates.
@@ -130,14 +139,14 @@ def check(name, cond, detail=""):
 check("title screen renders bright logo/text on top",
       bright(top(title), 150) > 2500, f"bright={bright(top(title), 150)}")
 check("title screen bottom shows touch prompt",
-      bright(bot(title)) > 1500, f"bright={bright(bot(title))}")
+      lit(bot(title)) > 1500, f"lit={lit(bot(title))}")
 
 # The launch bottom screen must contain only the centred TOUCH TO PLAY prompt:
-# every bright pixel should sit around the vertical centre and be centred
+# every lit pixel should sit around the vertical centre and be centred
 # horizontally.
 bimg = bot(title)
 pts = [(x, y) for y in range(bimg.height) for x in range(bimg.width)
-       if min(bimg.getpixel((x, y))) > 180]
+       if sum(bimg.getpixel((x, y))) > 330]
 if pts:
     xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
     bcx = (min(xs) + max(xs)) / 2; bcy = (min(ys) + max(ys)) / 2

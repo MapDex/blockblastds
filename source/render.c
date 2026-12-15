@@ -245,6 +245,44 @@ static void round_rect16(u16 *fb, int x, int y, int w, int h, int r, u16 col, in
     }
 }
 
+// Draw only the ring between an outer rounded rect and an inner rounded rect
+// (used for the heated board/danger frames so settled blocks inside the board
+// are never erased or redrawn).
+static void round_rect_ring16(u16 *fb, int x, int y, int w, int h, int r,
+                              int ix, int iy, int iw, int ih, int ir,
+                              u16 col, int a32)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (ir > iw / 2) ir = iw / 2;
+    if (ir > ih / 2) ir = ih / 2;
+    for (int yy = 0; yy < h; yy++) {
+        int sy = y + yy;
+        int inset = (yy < r) ? round_inset(r, yy)
+                  : (yy >= h - r ? round_inset(r, h - 1 - yy) : 0);
+        int ox0 = x + inset;
+        int ox1 = x + w - inset;
+        int hasInner = (iw > 0 && ih > 0 && sy >= iy && sy < iy + ih);
+        int ix0 = ox1, ix1 = ox1;
+        if (hasInner) {
+            int iyy = sy - iy;
+            int iins = (iyy < ir) ? round_inset(ir, iyy)
+                     : (iyy >= ih - ir ? round_inset(ir, ih - 1 - iyy) : 0);
+            ix0 = ix + iins;
+            ix1 = ix + iw - iins;
+            if (ix0 > ix1) { int t = ix0; ix0 = ix1; ix1 = t; }
+        }
+        if (ix0 > ox0)
+            hspan16(fb, ox0, ix0 < ox1 ? ix0 : ox1, sy, col, a32);
+        if (ix1 < ox1) {
+            int s = ix1 > ox0 ? ix1 : ox0;
+            hspan16(fb, s, ox1, sy, col, a32);
+        }
+    }
+}
+
 static void fill_circle16(u16 *fb, int cx, int cy, int r, u16 col, int a32)
 {
     if (r <= 0)
@@ -869,8 +907,8 @@ static void bot_template_init(void)
     }
 
     // Bake the unselected tray slots and the normal zero-danger aim grid
-    // (frame + 64 empty cells) into the template.  bot_draw_play() only
-    // redraws these when a slot is selected or danger is heating the board.
+    // (frame + 64 empty cells) into the template.  The incremental play
+    // renderer only redraws these when a slot is selected or danger is active.
     round_rect16(s_botTemplate, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10,
                  AIM_SZ + 10, 6, rgb555(26, 35, 86), 32);
     round_rect16(s_botTemplate, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4,
@@ -969,6 +1007,85 @@ static void top_draw_praise(u16 *fb, App *a)
                    rgb555(8, 10, 30), 1, alpha255_to_32(alpha));
         text_top_a(fb, a->praise.sub, cx, 104 + yoff, BB_FONT_BODY,
                    rgb555(255, 236, 160), 1, alpha255_to_32(alpha));
+    }
+}
+
+// Ghost piece, line-completion glow, rejection marks and clearing cells.
+// Shared by the full board draw and the incremental play renderer.
+static void top_draw_ghost_dying(App *a, u16 *fb, int bx, int by, u16 emptyCell)
+{
+    if (a->ghost.show && a->state == ST_PLAY) {
+        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+        if (a->ghost.inBounds) {
+            if (a->ghost.valid) {
+                if (s_prevLines > 0) {
+                    fx_t pulseA = FX(0.16f) + fx_mul(FX(0.10f),
+                                   sin_clock(a->time, FX(1.432f), 0));
+                    int a32 = alpha255_to_32(fx_to_int(pulseA * 255));
+                    for (int y = 0; y < BOARD_H; y++) {
+                        if (s_prevRows[y])
+                            fill_rect16(fb, bx, by + y * CELL, BOARD_SZ, CELL,
+                                        rgb555(255, 255, 255), a32);
+                    }
+                    for (int x = 0; x < BOARD_W; x++) {
+                        if (s_prevCols[x])
+                            fill_rect16(fb, bx + x * CELL, by, CELL, BOARD_SZ,
+                                        rgb555(255, 255, 255), a32);
+                    }
+                }
+                // Preview ghost is always over empty cells, so pre-blend its
+                // shades with emptyCell once and draw fast opaque spans.
+                draw_shape16_faded(fb, sh, bx + a->ghost.gx * CELL,
+                                   by + a->ghost.gy * CELL, CELL, 140,
+                                   FX_ONE, emptyCell);
+                u16 ghostHi = blend555_col(emptyCell, rgb555(255, 255, 255),
+                                          alpha255_to_32(110));
+                for (int i = 0; i < sh->n; i++) {
+                    int cx = bx + (a->ghost.gx + sh->cx[i]) * CELL;
+                    int cy = by + (a->ghost.gy + sh->cy[i]) * CELL;
+                    fill_rect16(fb, cx + 1, cy + 1, CELL - 2, 2,
+                                ghostHi, 32);
+                }
+            } else {
+                u16 badCell = blend555_col(emptyCell, rgb555(244, 74, 74),
+                                           alpha255_to_32(92));
+                for (int i = 0; i < sh->n; i++) {
+                    int gx = a->ghost.gx + sh->cx[i];
+                    int gy = a->ghost.gy + sh->cy[i];
+                    if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H) {
+                        fill_rect16(fb, bx + gx * CELL + 1, by + gy * CELL + 1,
+                                    CELL - 2, CELL - 2, badCell, 32);
+                    }
+                }
+            }
+        } else {
+            // Floating free-form while aiming off-grid (kept inside the
+            // screen so it remains visible while being lifted).  Pre-blend
+            // over the dark backdrop so no per-pixel alpha blend is needed.
+            draw_shape16_faded(fb, sh, a->ghost.floatX, a->ghost.floatY, CELL,
+                               102, FX(0.95f), rgb555(16, 22, 58));
+        }
+    }
+
+    // Clearing cells, staggered and then shrinking away.
+    for (int i = 0; i < a->numDying; i++) {
+        DyingCell *d = &a->dying[i];
+        int cx = bx + d->gx * CELL;
+        int cy = by + d->gy * CELL;
+        if (d->t <= 0) {
+            draw_block16(fb, cx, cy, CELL, d->col, 255, FX_ONE);
+        } else if (d->t < FX(0.3f)) {
+            draw_block16(fb, cx, cy, CELL, d->col, 255, FX(1.06f));
+            int flash = (int)(((int64_t)d->t * 230) / FX(0.3f));
+            fill_rect16(fb, cx, cy, CELL, CELL, rgb555(255, 255, 255),
+                        alpha255_to_32(flash));
+        } else {
+            fx_t k = (d->t - FX(0.3f)) / FX(0.7f);
+            k = FX_CLAMP01(k);
+            int alpha = 255 - fx_to_int(k * 255);
+            fx_t sc = FX_ONE - fx_mul(k, FX(0.9f));
+            draw_block16(fb, cx, cy, CELL, d->col, alpha, sc);
+        }
     }
 }
 
@@ -1071,80 +1188,7 @@ static void top_draw_board(App *a, u16 *fb)
         }
     }
 
-    // Ghost piece + line-completion glow + rejection marks.
-    if (a->ghost.show && a->state == ST_PLAY) {
-        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
-        if (a->ghost.inBounds) {
-            if (a->ghost.valid) {
-                if (s_prevLines > 0) {
-                    fx_t pulseA = FX(0.16f) + fx_mul(FX(0.10f),
-                                   sin_clock(a->time, FX(1.432f), 0));
-                    int a32 = alpha255_to_32(fx_to_int(pulseA * 255));
-                    for (int y = 0; y < BOARD_H; y++) {
-                        if (s_prevRows[y])
-                            fill_rect16(fb, bx, by + y * CELL, BOARD_SZ, CELL,
-                                        rgb555(255, 255, 255), a32);
-                    }
-                    for (int x = 0; x < BOARD_W; x++) {
-                        if (s_prevCols[x])
-                            fill_rect16(fb, bx + x * CELL, by, CELL, BOARD_SZ,
-                                        rgb555(255, 255, 255), a32);
-                    }
-                }
-                // Preview ghost is always over empty cells, so pre-blend its
-                // shades with emptyCell once and draw fast opaque spans.
-                draw_shape16_faded(fb, sh, bx + a->ghost.gx * CELL,
-                                   by + a->ghost.gy * CELL, CELL, 140,
-                                   FX_ONE, emptyCell);
-                u16 ghostHi = blend555_col(emptyCell, rgb555(255, 255, 255),
-                                          alpha255_to_32(110));
-                for (int i = 0; i < sh->n; i++) {
-                    int cx = bx + (a->ghost.gx + sh->cx[i]) * CELL;
-                    int cy = by + (a->ghost.gy + sh->cy[i]) * CELL;
-                    fill_rect16(fb, cx + 1, cy + 1, CELL - 2, 2,
-                                ghostHi, 32);
-                }
-            } else {
-                u16 badCell = blend555_col(emptyCell, rgb555(244, 74, 74),
-                                           alpha255_to_32(92));
-                for (int i = 0; i < sh->n; i++) {
-                    int gx = a->ghost.gx + sh->cx[i];
-                    int gy = a->ghost.gy + sh->cy[i];
-                    if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H) {
-                        fill_rect16(fb, bx + gx * CELL + 1, by + gy * CELL + 1,
-                                    CELL - 2, CELL - 2, badCell, 32);
-                    }
-                }
-            }
-        } else {
-            // Floating free-form while aiming off-grid (kept inside the
-            // screen so it remains visible while being lifted).  Pre-blend
-            // over the dark backdrop so no per-pixel alpha blend is needed.
-            draw_shape16_faded(fb, sh, a->ghost.floatX, a->ghost.floatY, CELL,
-                               102, FX(0.95f), rgb555(16, 22, 58));
-        }
-    }
-
-    // Clearing cells, staggered and then shrinking away.
-    for (int i = 0; i < a->numDying; i++) {
-        DyingCell *d = &a->dying[i];
-        int cx = bx + d->gx * CELL;
-        int cy = by + d->gy * CELL;
-        if (d->t <= 0) {
-            draw_block16(fb, cx, cy, CELL, d->col, 255, FX_ONE);
-        } else if (d->t < FX(0.3f)) {
-            draw_block16(fb, cx, cy, CELL, d->col, 255, FX(1.06f));
-            int flash = (int)(((int64_t)d->t * 230) / FX(0.3f));
-            fill_rect16(fb, cx, cy, CELL, CELL, rgb555(255, 255, 255),
-                        alpha255_to_32(flash));
-        } else {
-            fx_t k = (d->t - FX(0.3f)) / FX(0.7f);
-            k = FX_CLAMP01(k);
-            int alpha = 255 - fx_to_int(k * 255);
-            fx_t sc = FX_ONE - fx_mul(k, FX(0.9f));
-            draw_block16(fb, cx, cy, CELL, d->col, alpha, sc);
-        }
-    }
+    top_draw_ghost_dying(a, fb, bx, by, emptyCell);
 }
 
 static void top_draw_hud(App *a, u16 *fb)
@@ -1426,35 +1470,6 @@ static bool top_effects_active(const App *a)
     return fx_any_active();
 }
 
-static uint64_t top_dynamic_cells(const App *a)
-{
-    uint64_t m = 0;
-    for (int y = 0; y < BOARD_H; y++) {
-        for (int x = 0; x < BOARD_W; x++) {
-            bool dyn = a->g.board[y][x] >= 0;
-            if (a->ghost.show && a->ghost.inBounds && a->ghost.valid &&
-                s_prevLines > 0 && (s_prevRows[y] || s_prevCols[x]))
-                dyn = true;
-            for (int i = 0; i < a->numDying; i++) {
-                if (a->dying[i].gx == x && a->dying[i].gy == y)
-                    dyn = true;
-            }
-            if (dyn)
-                m |= (uint64_t)1 << (y * BOARD_W + x);
-        }
-    }
-    if (a->ghost.show && a->ghost.inBounds) {
-        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
-        for (int i = 0; i < sh->n; i++) {
-            int gx = a->ghost.gx + sh->cx[i];
-            int gy = a->ghost.gy + sh->cy[i];
-            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
-                m |= (uint64_t)1 << (gy * BOARD_W + gx);
-        }
-    }
-    return m;
-}
-
 static DirtyRect top_float_rect(const App *a)
 {
     DirtyRect r = { 0, 0, 0, 0, false };
@@ -1471,7 +1486,8 @@ static DirtyRect top_float_rect(const App *a)
 
 static bool s_topPlayActive;
 static bool s_topPrevFullBoard;
-static uint64_t s_topPrevCells;
+static int8_t s_topCellColor[BOARD_H][BOARD_W];  // resting block drawn in cell
+static uint64_t s_topPrevTransient;              // ghost/preview/dying/pop cells
 static DirtyRect s_topPrevFloat;
 static int s_topPrevShakeX, s_topPrevShakeY;
 static DirtyRect s_prevPartRects[MAX_PARTICLES];
@@ -1549,6 +1565,80 @@ static void top_record_effects(const App *a)
         s_prevPraiseRect.h = h + 5;
         s_prevPraiseRect.valid = true;
     }
+}
+
+// Cells whose resting block must be restored/redrawn because an animated
+// overlay (ghost, line preview, clearing cell, placement pop) touched them.
+static uint64_t top_transient_cells(const App *a)
+{
+    uint64_t m = 0;
+    if (a->ghost.show && a->ghost.inBounds) {
+        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+        for (int i = 0; i < sh->n; i++) {
+            int gx = a->ghost.gx + sh->cx[i];
+            int gy = a->ghost.gy + sh->cy[i];
+            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
+                m |= (uint64_t)1 << (gy * BOARD_W + gx);
+        }
+        if (a->ghost.valid && s_prevLines > 0) {
+            for (int y = 0; y < BOARD_H; y++) {
+                if (!s_prevRows[y]) continue;
+                for (int x = 0; x < BOARD_W; x++)
+                    m |= (uint64_t)1 << (y * BOARD_W + x);
+            }
+            for (int x = 0; x < BOARD_W; x++) {
+                if (!s_prevCols[x]) continue;
+                for (int y = 0; y < BOARD_H; y++)
+                    m |= (uint64_t)1 << (y * BOARD_W + x);
+            }
+        }
+    }
+    for (int i = 0; i < a->numDying; i++) {
+        int gx = a->dying[i].gx, gy = a->dying[i].gy;
+        if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
+            m |= (uint64_t)1 << (gy * BOARD_W + gx);
+    }
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            if (a->placeAnim[y][x] > 0)
+                m |= (uint64_t)1 << (y * BOARD_W + x);
+        }
+    }
+    return m;
+}
+
+// Mark board cells whose padded cell rect intersects a restored screen rect.
+static void top_mark_dirty_rect(uint64_t *dirty, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    int rx1 = x + w;
+    int ry1 = y + h;
+    for (int cy = 0; cy < BOARD_H; cy++) {
+        int ty0 = BOARD_PY + cy * CELL - 1;
+        int ty1 = ty0 + CELL + 2;
+        if (ty0 >= ry1 || ty1 <= y)
+            continue;
+        for (int cx = 0; cx < BOARD_W; cx++) {
+            int tx0 = BOARD_PX + cx * CELL - 1;
+            int tx1 = tx0 + CELL + 2;
+            if (tx0 < rx1 && tx1 > x)
+                *dirty |= (uint64_t)1 << (cy * BOARD_W + cx);
+        }
+    }
+}
+
+// Restore the four strips of the danger halo band (12 px around the outer
+// board frame) from the template so alpha-blended rings never accumulate.
+static void top_restore_halo_strips(u16 *fb)
+{
+    const u16 *tpl = s_topTemplate;
+    int fx0 = BOARD_PX - 7, fy0 = BOARD_PY - 7;
+    int fx1 = BOARD_PX + BOARD_SZ + 7, fy1 = BOARD_PY + BOARD_SZ + 7;
+    restore_tpl_rect(fb, tpl, fx0 - 12, fy0 - 12, (fx1 - fx0) + 24, 12);
+    restore_tpl_rect(fb, tpl, fx0 - 12, fy1, (fx1 - fx0) + 24, 12);
+    restore_tpl_rect(fb, tpl, fx0 - 12, fy0, 12, fy1 - fy0);
+    restore_tpl_rect(fb, tpl, fx1, fy0, 12, fy1 - fy0);
 }
 
 static void top_draw_fps(u16 *fb, const App *a)
@@ -1673,66 +1763,58 @@ static void draw_top(App *a, u16 *fb)
         return;
     }
 
-    // Normal gameplay: incremental dirty-region update.  Effects (particles,
-    // popups, praise), dying cells, shake and danger are all handled with small
-    // dirty rects instead of falling back to a full-screen template copy.
+    // Normal gameplay: incremental dirty-region update with cached resting
+    // blocks.  Placed blocks are drawn once and kept on the canvas; only cells
+    // whose block changed, or that were touched by a transient overlay/effect,
+    // are restored and redrawn.  Effects, shake and danger never fall back to
+    // a full-screen template copy during play.
     bool needFull = !s_topPlayActive;
-    bool fullBoard = (a->danger != 0 || s_shakeX != 0 || s_shakeY != 0);
+    bool shake = (s_shakeX != 0 || s_shakeY != 0);
+    bool prevShake = (s_topPrevShakeX != 0 || s_topPrevShakeY != 0);
+    bool danger = (a->danger != 0);
     bool effectsNow = top_effects_active(a);
     bool effectsPrev = (s_prevPartCount > 0 || s_prevPopCount > 0 ||
                         s_prevPraiseRect.valid);
 
-    // HUD values only need redrawing when one of them changed, a pulsing
-    // effect is active, or effects/board-shake may have painted over the panel.
     bool hudPulse = (a->g.combo >= 2) || a->newBest;
     bool hudSame = s_topHudValid && s_topHudScore == a->scoreDisp &&
                    s_topHudBest == a->g.best && s_topHudCombo == a->g.combo &&
                    s_topHudNewBest == a->newBest;
-    bool drawHud = needFull || !hudSame || hudPulse || fullBoard ||
-                   s_topPrevFullBoard || effectsNow || effectsPrev;
+    bool drawHud = needFull || !hudSame || hudPulse || danger || shake ||
+                   prevShake || s_topPrevFullBoard || effectsNow || effectsPrev;
 
     if (needFull) {
         dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
-    } else {
-        // Restore previous frame's effect boxes from the template.
-        for (int i = 0; i < s_prevPartCount; i++)
-            restore_tpl_rect(fb, s_topTemplate, s_prevPartRects[i].x,
-                             s_prevPartRects[i].y, s_prevPartRects[i].w,
-                             s_prevPartRects[i].h);
-        for (int i = 0; i < s_prevPopCount; i++)
-            restore_tpl_rect(fb, s_topTemplate, s_prevPopRects[i].x,
-                             s_prevPopRects[i].y, s_prevPopRects[i].w,
-                             s_prevPopRects[i].h);
-        if (s_prevPraiseRect.valid)
-            restore_tpl_rect(fb, s_topTemplate, s_prevPraiseRect.x,
-                             s_prevPraiseRect.y, s_prevPraiseRect.w,
-                             s_prevPraiseRect.h);
+        for (int y = 0; y < BOARD_H; y++)
+            for (int x = 0; x < BOARD_W; x++)
+                s_topCellColor[y][x] = -1;
+        s_topPrevTransient = 0;
+        s_topPrevFloat.valid = false;
+    }
 
-        // Erase previous frame's dynamic board cells from the template.
-        uint64_t pm = s_topPrevCells;
-        while (pm) {
-            int bit = 0;
-            uint64_t t = pm;
-            while (!(t & 1)) { t >>= 1; bit++; }
-            pm &= pm - 1;
-            int cx = bit % BOARD_W;
-            int cy = bit / BOARD_W;
-            restore_tpl_rect(fb, s_topTemplate,
-                             BOARD_PX + cx * CELL - 1,
-                             BOARD_PY + cy * CELL - 1,
-                             CELL + 2, CELL + 2);
-        }
-        if (s_topPrevFloat.valid)
-            restore_tpl_rect(fb, s_topTemplate, s_topPrevFloat.x,
-                             s_topPrevFloat.y, s_topPrevFloat.w,
-                             s_topPrevFloat.h);
-
+    if (shake || prevShake) {
         // Screen shake moves the whole board: restore the union of the old and
         // new board bounding boxes (including the danger-halo margin) from the
-        // template.  Without shake, a frame where danger just ended needs one
-        // restore of the normal board area to clear the heated frame/cells.
-        int prevSx = s_topPrevShakeX, prevSy = s_topPrevShakeY;
-        if (s_shakeX || s_shakeY || prevSx || prevSy) {
+        // template, then draw the full shifted board.
+        if (!needFull) {
+            for (int i = 0; i < s_prevPartCount; i++)
+                restore_tpl_rect(fb, s_topTemplate, s_prevPartRects[i].x,
+                                 s_prevPartRects[i].y, s_prevPartRects[i].w,
+                                 s_prevPartRects[i].h);
+            for (int i = 0; i < s_prevPopCount; i++)
+                restore_tpl_rect(fb, s_topTemplate, s_prevPopRects[i].x,
+                                 s_prevPopRects[i].y, s_prevPopRects[i].w,
+                                 s_prevPopRects[i].h);
+            if (s_prevPraiseRect.valid)
+                restore_tpl_rect(fb, s_topTemplate, s_prevPraiseRect.x,
+                                 s_prevPraiseRect.y, s_prevPraiseRect.w,
+                                 s_prevPraiseRect.h);
+            if (s_topPrevFloat.valid)
+                restore_tpl_rect(fb, s_topTemplate, s_topPrevFloat.x,
+                                 s_topPrevFloat.y, s_topPrevFloat.w,
+                                 s_topPrevFloat.h);
+
+            int prevSx = s_topPrevShakeX, prevSy = s_topPrevShakeY;
             int minSx = s_shakeX < prevSx ? s_shakeX : prevSx;
             int maxSx = s_shakeX > prevSx ? s_shakeX : prevSx;
             int minSy = s_shakeY < prevSy ? s_shakeY : prevSy;
@@ -1742,14 +1824,102 @@ static void draw_top(App *a, u16 *fb)
             if (minSy > 0) minSy = 0;
             if (maxSy < 0) maxSy = 0;
             int rx0 = 0 + minSx;
-            int rx1 = 176 + maxSx;      // board + right halo margin
+            int rx1 = 176 + maxSx;
             int ry0 = 0 + minSy;
             int ry1 = TOP_H + maxSy;
             restore_tpl_rect(fb, s_topTemplate, rx0, ry0,
                              rx1 - rx0, ry1 - ry0);
-        } else if (s_topPrevFullBoard && !fullBoard) {
-            restore_tpl_rect(fb, s_topTemplate, 0, 0, 176, TOP_H);
+
+            if (drawHud) {
+                restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                                 PANEL_SCORE_Y + 20, PANEL_W - 4, PANEL_SCORE_H - 22);
+                restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                                 PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 22);
+                restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                                 PANEL_COMBO_Y + 22, PANEL_W - 4, PANEL_COMBO_H - 24);
+            }
+            if (a->showFps || s_fpsBoxDrawn)
+                restore_tpl_rect(fb, s_topTemplate, TOP_W - 90, 0, 90, 19);
         }
+
+        top_draw_board(a, fb);
+        if (drawHud) {
+            top_draw_hud(a, fb);
+            s_topHudScore = a->scoreDisp;
+            s_topHudBest = a->g.best;
+            s_topHudCombo = a->g.combo;
+            s_topHudNewBest = a->newBest;
+            s_topHudValid = true;
+        }
+        top_draw_praise(fb, a);
+        top_draw_particles(fb);
+        top_draw_popups(fb);
+        top_draw_fps(fb, a);
+        s_fpsBoxDrawn = a->showFps;
+
+        for (int y = 0; y < BOARD_H; y++)
+            for (int x = 0; x < BOARD_W; x++)
+                s_topCellColor[y][x] = -1;   // next stable frame redraws blocks
+        s_topPrevTransient = 0;
+        s_topPrevFloat.valid = false;
+        s_topPrevFullBoard = danger;
+        s_topPrevShakeX = s_shakeX;
+        s_topPrevShakeY = s_shakeY;
+        top_record_effects(a);
+        s_topPlayActive = true;
+        return;
+    }
+
+    uint64_t curTransient = top_transient_cells(a);
+    uint64_t dirty = 0;
+    bool cellsClean = needFull;
+    bool dangerEndRestore = (!danger && s_topPrevFullBoard);
+
+    if (!needFull) {
+        // Restore previous effect boxes and mark any cells they touched.
+        for (int i = 0; i < s_prevPartCount; i++) {
+            restore_tpl_rect(fb, s_topTemplate, s_prevPartRects[i].x,
+                             s_prevPartRects[i].y, s_prevPartRects[i].w,
+                             s_prevPartRects[i].h);
+            top_mark_dirty_rect(&dirty, s_prevPartRects[i].x,
+                                s_prevPartRects[i].y, s_prevPartRects[i].w,
+                                s_prevPartRects[i].h);
+        }
+        for (int i = 0; i < s_prevPopCount; i++) {
+            restore_tpl_rect(fb, s_topTemplate, s_prevPopRects[i].x,
+                             s_prevPopRects[i].y, s_prevPopRects[i].w,
+                             s_prevPopRects[i].h);
+            top_mark_dirty_rect(&dirty, s_prevPopRects[i].x,
+                                s_prevPopRects[i].y, s_prevPopRects[i].w,
+                                s_prevPopRects[i].h);
+        }
+        if (s_prevPraiseRect.valid) {
+            restore_tpl_rect(fb, s_topTemplate, s_prevPraiseRect.x,
+                             s_prevPraiseRect.y, s_prevPraiseRect.w,
+                             s_prevPraiseRect.h);
+            top_mark_dirty_rect(&dirty, s_prevPraiseRect.x,
+                                s_prevPraiseRect.y, s_prevPraiseRect.w,
+                                s_prevPraiseRect.h);
+        }
+        if (s_topPrevFloat.valid) {
+            restore_tpl_rect(fb, s_topTemplate, s_topPrevFloat.x,
+                             s_topPrevFloat.y, s_topPrevFloat.w,
+                             s_topPrevFloat.h);
+            top_mark_dirty_rect(&dirty, s_topPrevFloat.x, s_topPrevFloat.y,
+                                s_topPrevFloat.w, s_topPrevFloat.h);
+        }
+
+        if (dangerEndRestore) {
+            // Clear the heated frame/empty cells back to the normal board.
+            restore_tpl_rect(fb, s_topTemplate, 0, 0, 176, TOP_H);
+            for (int y = 0; y < BOARD_H; y++)
+                for (int x = 0; x < BOARD_W; x++)
+                    s_topCellColor[y][x] = -1;
+            dirty = 0;
+            cellsClean = true;
+        }
+        if (danger)
+            top_restore_halo_strips(fb);
 
         if (drawHud) {
             restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
@@ -1763,7 +1933,109 @@ static void draw_top(App *a, u16 *fb)
             restore_tpl_rect(fb, s_topTemplate, TOP_W - 90, 0, 90, 19);
     }
 
-    top_draw_board(a, fb);
+    // Cells whose resting block changed, plus overlay cells from this/prev frame.
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            if (s_topCellColor[y][x] != a->g.board[y][x])
+                dirty |= (uint64_t)1 << (y * BOARD_W + x);
+        }
+    }
+    dirty |= s_topPrevTransient | curTransient;
+
+    if (!cellsClean) {
+        uint64_t dm = dirty;
+        while (dm) {
+            int bit = 0;
+            uint64_t t = dm;
+            while (!(t & 1)) { t >>= 1; bit++; }
+            dm &= dm - 1;
+            int cx = bit % BOARD_W;
+            int cy = bit / BOARD_W;
+            restore_tpl_rect(fb, s_topTemplate,
+                             BOARD_PX + cx * CELL - 1,
+                             BOARD_PY + cy * CELL - 1,
+                             CELL + 2, CELL + 2);
+        }
+    }
+
+    int dgi = fx_to_int(a->danger * 100);
+    u16 emptyCell = rgb555(mix_ch(20, 46, dgi * 255 / 100),
+                           mix_ch(27, 22, dgi * 255 / 100),
+                           mix_ch(62, 42, dgi * 255 / 100));
+
+    if (danger) {
+        // Draw only the heated halo/frame ring and empty cells; occupied
+        // blocks stay cached on the canvas and are never erased.
+        fx_t pulse = FX(0.55f) + fx_mul(FX(0.45f), sin_clock(a->time, FX(0.875f), 0));
+        fx_t heat = fx_mul(a->danger, pulse);
+        int heatI = clamp_i(fx_to_int(heat * 100), 0, 100);
+        if (a->danger > FX(0.02f)) {
+            for (int i = 3; i >= 1; i--) {
+                int pad = 7 + i * 4;
+                int al = clamp_i((int)(((int64_t)heat * FX(44.0f / (float)i)) >> 32), 0, 255);
+                u16 ringCol = rgb555(235, 60, 80);
+                fill_rect16(fb, BOARD_PX - pad, BOARD_PY - pad,
+                            BOARD_SZ + pad * 2, 4, ringCol, alpha255_to_32(al));
+                fill_rect16(fb, BOARD_PX - pad, BOARD_PY + BOARD_SZ + pad - 4,
+                            BOARD_SZ + pad * 2, 4, ringCol, alpha255_to_32(al));
+                fill_rect16(fb, BOARD_PX - pad, BOARD_PY - pad + 4, 4,
+                            BOARD_SZ + pad * 2 - 8, ringCol, alpha255_to_32(al));
+                fill_rect16(fb, BOARD_PX + BOARD_SZ + pad - 4,
+                            BOARD_PY - pad + 4, 4, BOARD_SZ + pad * 2 - 8,
+                            ringCol, alpha255_to_32(al));
+            }
+        }
+        int fr = mix_ch(30, 188, heatI * 255 / 100);
+        int fg = mix_ch(40, 34, heatI * 255 / 100);
+        int fb_ = mix_ch(96, 52, heatI * 255 / 100);
+        round_rect_ring16(fb, BOARD_PX - 7, BOARD_PY - 7,
+                          BOARD_SZ + 14, BOARD_SZ + 14, 8,
+                          BOARD_PX - 4, BOARD_PY - 4, BOARD_SZ + 8,
+                          BOARD_SZ + 8, 6, rgb555(fr, fg, fb_), 32);
+        for (int y = 0; y < BOARD_H; y++) {
+            for (int x = 0; x < BOARD_W; x++) {
+                if (a->g.board[y][x] < 0)
+                    fill_rect16(fb, BOARD_PX + x * CELL + 1,
+                                BOARD_PY + y * CELL + 1, CELL - 2, CELL - 2,
+                                emptyCell, 32);
+            }
+        }
+    }
+
+    // Draw resting blocks only for dirty cells.
+    {
+        uint64_t dm = dirty;
+        while (dm) {
+            int bit = 0;
+            uint64_t t = dm;
+            while (!(t & 1)) { t >>= 1; bit++; }
+            dm &= dm - 1;
+            int cx = bit % BOARD_W;
+            int cy = bit / BOARD_W;
+            int c = a->g.board[cy][cx];
+            s_topCellColor[cy][cx] = (int8_t)c;
+            if (c < 0)
+                continue;
+            int px = BOARD_PX + cx * CELL;
+            int py = BOARD_PY + cy * CELL;
+            fx_t pop = a->placeAnim[cy][cx];
+            fx_t scale = FX_ONE;
+            if (pop > 0) {
+                fx_t sn = sin_turns(fx_mul(pop, FX(0.5f)));
+                scale = FX_ONE + fx_mul(FX(0.22f), sn);
+            }
+            draw_block16(fb, px, py, CELL, c, 255, pop > 0 ? scale : FX_ONE);
+            if (pop > FX(0.6f)) {
+                int flash = clamp_i(fx_to_int(fx_mul(pop - FX(0.6f), FX(2.5f)) * 130),
+                                    0, 255);
+                fill_rect16(fb, px + 1, py + 1, CELL - 2, CELL - 2,
+                            rgb555(255, 255, 255), alpha255_to_32(flash));
+            }
+        }
+    }
+
+    top_draw_ghost_dying(a, fb, BOARD_PX, BOARD_PY, emptyCell);
+
     if (drawHud) {
         top_draw_hud(a, fb);
         s_topHudScore = a->scoreDisp;
@@ -1778,11 +2050,11 @@ static void draw_top(App *a, u16 *fb)
     top_draw_fps(fb, a);
     s_fpsBoxDrawn = a->showFps;
 
-    s_topPrevCells = top_dynamic_cells(a);
+    s_topPrevTransient = curTransient;
     s_topPrevFloat = top_float_rect(a);
-    s_topPrevFullBoard = fullBoard;
-    s_topPrevShakeX = s_shakeX;
-    s_topPrevShakeY = s_shakeY;
+    s_topPrevFullBoard = danger;
+    s_topPrevShakeX = 0;
+    s_topPrevShakeY = 0;
     top_record_effects(a);
     s_topPlayActive = true;
 }
@@ -1790,66 +2062,44 @@ static void draw_top(App *a, u16 *fb)
 // ---------------------------------------------------------------------------
 // Bottom-screen frame rendering
 // ---------------------------------------------------------------------------
-static void bot_draw_play(App *a, u16 *fb)
+static uint64_t bot_ghost_cells(const App *a)
 {
-    // Aim-grid mirror: heats up with the same danger signal as the top board.
-    // Colours are computed directly in 16bpp (no 8-level palette steps), so
-    // the danger glow pulses as smoothly as the top border.
-    fx_t dg = a->danger;
-    fx_t pulse = FX(0.55f) + fx_mul(FX(0.45f), sin_clock(a->time, FX(0.875f), 0));
-    fx_t heat = fx_mul(dg, pulse);
-    int hi = clamp_i(fx_to_int(heat * 255), 0, 255);
-    int dgi = clamp_i(fx_to_int(dg * 255), 0, 255);
-
-    // Normal play uses the aim-grid frame and 64 empty cells baked into
-    // s_botTemplate, so only filled cells need drawing.  Danger heat switches
-    // to the full dynamic frame/empty-cell redraw.
-    bool aimStatic = (dg == 0);
-    if (!aimStatic) {
-        u16 heatFrame = rgb555(mix_ch(26, 176, hi), mix_ch(35, 40, hi),
-                               mix_ch(86, 52, hi));
-        round_rect16(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10, AIM_SZ + 10, 6,
-                     heatFrame, 32);
-        round_rect16(fb, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4, AIM_SZ + 4, 4,
-                     s_p_frame_inner, 32);
-    }
-
-    u16 emptyAim = rgb555(mix_ch(19, 45, dgi), mix_ch(26, 21, dgi),
-                          mix_ch(60, 40, dgi));
-    for (int y = 0; y < BOARD_H; y++) {
-        for (int x = 0; x < BOARD_W; x++) {
-            int c = a->g.board[y][x];
-            if (c < 0) {
-                if (!aimStatic) {
-                    fill_rect16(fb, AIM_X + x * AIM_CELL + 1,
-                                AIM_Y + y * AIM_CELL + 1, AIM_CELL - 2,
-                                AIM_CELL - 2, emptyAim, 32);
-                }
-            } else {
-                // Same smooth shaded block as the top board (gradient face,
-                // bevel bands and alpha blending are now possible here).
-                draw_block16(fb, AIM_X + x * AIM_CELL, AIM_Y + y * AIM_CELL,
-                             AIM_CELL, c, 255, FX_ONE);
-            }
-        }
-    }
-
-    // Ghost on the mirror: opaque pre-blended colour (no per-pixel blend).
+    uint64_t m = 0;
     if (a->ghost.show && a->ghost.inBounds) {
         const Shape *sh = &g_shapes[a->ghost.shapeIdx];
-        u16 gcol = a->ghost.valid ? s_p_ghost_ok : s_p_ghost_bad;
         for (int i = 0; i < sh->n; i++) {
             int gx = a->ghost.gx + sh->cx[i];
             int gy = a->ghost.gy + sh->cy[i];
-            if (gx < 0 || gx >= BOARD_W || gy < 0 || gy >= BOARD_H)
-                continue;
-            fill_rect16(fb, AIM_X + gx * AIM_CELL + 1,
-                        AIM_Y + gy * AIM_CELL + 1, AIM_CELL - 2, AIM_CELL - 2,
-                        gcol, 32);
+            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
+                m |= (uint64_t)1 << (gy * BOARD_W + gx);
         }
     }
+    return m;
+}
 
-    // Tray slots.
+static void bot_mark_dirty_rect(uint64_t *dirty, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    int rx1 = x + w;
+    int ry1 = y + h;
+    for (int cy = 0; cy < BOARD_H; cy++) {
+        int ty0 = AIM_Y + cy * AIM_CELL - 1;
+        int ty1 = ty0 + AIM_CELL + 2;
+        if (ty0 >= ry1 || ty1 <= y)
+            continue;
+        for (int cx = 0; cx < BOARD_W; cx++) {
+            int tx0 = AIM_X + cx * AIM_CELL - 1;
+            int tx1 = tx0 + AIM_CELL + 2;
+            if (tx0 < rx1 && tx1 > x)
+                *dirty |= (uint64_t)1 << (cy * BOARD_W + cx);
+        }
+    }
+}
+
+// Tray slots, tray pieces, return animation and the piece riding the stylus.
+static void bot_draw_tray(App *a, u16 *fb)
+{
     for (int i = 0; i < NUM_SLOTS; i++) {
         int ox, oy;
         slot_center(i, &ox, &oy);
@@ -1918,27 +2168,6 @@ static void bot_draw_play(App *a, u16 *fb)
             draw_shape16(fb, sh, cx, cy, cell, 255, FX_ONE);
         }
     }
-}
-
-static uint64_t bot_aim_cells(const App *a)
-{
-    uint64_t m = 0;
-    for (int y = 0; y < BOARD_H; y++) {
-        for (int x = 0; x < BOARD_W; x++) {
-            if (a->g.board[y][x] >= 0)
-                m |= (uint64_t)1 << (y * BOARD_W + x);
-        }
-    }
-    if (a->ghost.show && a->ghost.inBounds) {
-        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
-        for (int i = 0; i < sh->n; i++) {
-            int gx = a->ghost.gx + sh->cx[i];
-            int gy = a->ghost.gy + sh->cy[i];
-            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
-                m |= (uint64_t)1 << (gy * BOARD_W + gx);
-        }
-    }
-    return m;
 }
 
 static DirtyRect rect_invalid(void)
@@ -2014,7 +2243,8 @@ static void bot_piece_rects(const App *a, DirtyRect tray[NUM_SLOTS],
 
 static bool s_botPlayActive;
 static bool s_botPrevFullAim;
-static uint64_t s_botPrevAimCells;
+static int8_t s_botCellColor[BOARD_H][BOARD_W];   // resting block drawn in aim cell
+static uint64_t s_botPrevGhostCells;
 static DirtyRect s_botPrevTray[NUM_SLOTS];
 static DirtyRect s_botPrevRet;
 static DirtyRect s_botPrevDrag;
@@ -2058,40 +2288,45 @@ static void draw_bottom(App *a, u16 *fb)
     }
 
     if (a->state == ST_PLAY) {
-        bool fullAim = (a->danger != 0);
-        bool needFull = !s_botPlayActive || fullAim || s_botPrevFullAim;
+        bool danger = (a->danger != 0);
+        bool needFull = !s_botPlayActive;
         int curSel = (a->cur.active && a->cur.slot >= 0) ? a->cur.slot : -1;
+        uint64_t curGhost = bot_ghost_cells(a);
+        uint64_t dirty = 0;
+        bool cellsClean = needFull;
 
         if (needFull) {
             dmaCopyWords(0, s_botTemplate, fb, sizeof(s_botTemplate));
+            for (int y = 0; y < BOARD_H; y++)
+                for (int x = 0; x < BOARD_W; x++)
+                    s_botCellColor[y][x] = -1;
+            s_botPrevGhostCells = 0;
+            for (int i = 0; i < NUM_SLOTS; i++)
+                s_botPrevTray[i].valid = false;
+            s_botPrevRet.valid = false;
+            s_botPrevDrag.valid = false;
+            s_botPrevSel = -1;
         } else {
-            uint64_t pm = s_botPrevAimCells;
-            while (pm) {
-                int bit = 0;
-                uint64_t t = pm;
-                while (!(t & 1)) { t >>= 1; bit++; }
-                pm &= pm - 1;
-                int cx = bit % BOARD_W;
-                int cy = bit / BOARD_W;
-                restore_tpl_rect(fb, s_botTemplate,
-                                 AIM_X + cx * AIM_CELL - 1,
-                                 AIM_Y + cy * AIM_CELL - 1,
-                                 AIM_CELL + 2, AIM_CELL + 2);
-            }
             for (int i = 0; i < NUM_SLOTS; i++) {
                 if (s_botPrevTray[i].valid)
                     restore_tpl_rect(fb, s_botTemplate, s_botPrevTray[i].x,
                                      s_botPrevTray[i].y, s_botPrevTray[i].w,
                                      s_botPrevTray[i].h);
             }
-            if (s_botPrevRet.valid)
+            if (s_botPrevRet.valid) {
                 restore_tpl_rect(fb, s_botTemplate, s_botPrevRet.x,
                                  s_botPrevRet.y, s_botPrevRet.w,
                                  s_botPrevRet.h);
-            if (s_botPrevDrag.valid)
+                bot_mark_dirty_rect(&dirty, s_botPrevRet.x, s_botPrevRet.y,
+                                    s_botPrevRet.w, s_botPrevRet.h);
+            }
+            if (s_botPrevDrag.valid) {
                 restore_tpl_rect(fb, s_botTemplate, s_botPrevDrag.x,
                                  s_botPrevDrag.y, s_botPrevDrag.w,
                                  s_botPrevDrag.h);
+                bot_mark_dirty_rect(&dirty, s_botPrevDrag.x, s_botPrevDrag.y,
+                                    s_botPrevDrag.w, s_botPrevDrag.h);
+            }
             if (s_botPrevSel >= 0 && s_botPrevSel != curSel) {
                 int ox, oy;
                 slot_center(s_botPrevSel, &ox, &oy);
@@ -2100,12 +2335,97 @@ static void draw_bottom(App *a, u16 *fb)
             }
         }
 
-        bot_draw_play(a, fb);
+        // Cells whose resting block changed, plus ghost cells from this/prev frame.
+        for (int y = 0; y < BOARD_H; y++) {
+            for (int x = 0; x < BOARD_W; x++) {
+                if (s_botCellColor[y][x] != a->g.board[y][x])
+                    dirty |= (uint64_t)1 << (y * BOARD_W + x);
+            }
+        }
+        dirty |= s_botPrevGhostCells | curGhost;
 
-        s_botPrevAimCells = bot_aim_cells(a);
+        if (!cellsClean) {
+            uint64_t dm = dirty;
+            while (dm) {
+                int bit = 0;
+                uint64_t t = dm;
+                while (!(t & 1)) { t >>= 1; bit++; }
+                dm &= dm - 1;
+                int cx = bit % BOARD_W;
+                int cy = bit / BOARD_W;
+                restore_tpl_rect(fb, s_botTemplate,
+                                 AIM_X + cx * AIM_CELL - 1,
+                                 AIM_Y + cy * AIM_CELL - 1,
+                                 AIM_CELL + 2, AIM_CELL + 2);
+            }
+        }
+
+        // Danger heat or danger->normal transition: only the outer frame ring
+        // and empty cells are redrawn; occupied blocks stay cached.
+        if (danger || s_botPrevFullAim) {
+            fx_t dg = a->danger;
+            fx_t pulse = FX(0.55f) + fx_mul(FX(0.45f), sin_clock(a->time, FX(0.875f), 0));
+            fx_t heat = fx_mul(dg, pulse);
+            int hi = clamp_i(fx_to_int(heat * 255), 0, 255);
+            int dgi = clamp_i(fx_to_int(dg * 255), 0, 255);
+            u16 heatFrame = rgb555(mix_ch(26, 176, hi), mix_ch(35, 40, hi),
+                                   mix_ch(86, 52, hi));
+            round_rect_ring16(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10,
+                              AIM_SZ + 10, 6, AIM_X - 2, AIM_Y - 2,
+                              AIM_SZ + 4, AIM_SZ + 4, 4, heatFrame, 32);
+            u16 emptyAim = rgb555(mix_ch(19, 45, dgi), mix_ch(26, 21, dgi),
+                                  mix_ch(60, 40, dgi));
+            for (int y = 0; y < BOARD_H; y++) {
+                for (int x = 0; x < BOARD_W; x++) {
+                    if (a->g.board[y][x] < 0)
+                        fill_rect16(fb, AIM_X + x * AIM_CELL + 1,
+                                    AIM_Y + y * AIM_CELL + 1, AIM_CELL - 2,
+                                    AIM_CELL - 2, emptyAim, 32);
+                }
+            }
+        }
+
+        // Draw resting blocks only for dirty cells.
+        {
+            uint64_t dm = dirty;
+            while (dm) {
+                int bit = 0;
+                uint64_t t = dm;
+                while (!(t & 1)) { t >>= 1; bit++; }
+                dm &= dm - 1;
+                int cx = bit % BOARD_W;
+                int cy = bit / BOARD_W;
+                int c = a->g.board[cy][cx];
+                s_botCellColor[cy][cx] = (int8_t)c;
+                if (c >= 0) {
+                    draw_block16(fb, AIM_X + cx * AIM_CELL,
+                                 AIM_Y + cy * AIM_CELL, AIM_CELL, c, 255,
+                                 FX_ONE);
+                }
+            }
+        }
+
+        // Ghost on the mirror: opaque pre-blended colour (no per-pixel blend).
+        if (a->ghost.show && a->ghost.inBounds) {
+            const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+            u16 gcol = a->ghost.valid ? s_p_ghost_ok : s_p_ghost_bad;
+            for (int i = 0; i < sh->n; i++) {
+                int gx = a->ghost.gx + sh->cx[i];
+                int gy = a->ghost.gy + sh->cy[i];
+                if (gx < 0 || gx >= BOARD_W || gy < 0 || gy >= BOARD_H)
+                    continue;
+                fill_rect16(fb, AIM_X + gx * AIM_CELL + 1,
+                            AIM_Y + gy * AIM_CELL + 1, AIM_CELL - 2,
+                            AIM_CELL - 2, gcol, 32);
+            }
+        }
+
+        bot_draw_tray(a, fb);
+
+        s_botPrevGhostCells = curGhost;
         bot_piece_rects(a, s_botPrevTray, &s_botPrevRet, &s_botPrevDrag);
         s_botPrevSel = curSel;
-        s_botPrevFullAim = fullAim;
+        s_botPrevFullAim = danger;
         s_botPlayActive = true;
         return;
     }
@@ -2134,8 +2454,6 @@ static void draw_bottom(App *a, u16 *fb)
                  BB_FONT_SMALL, s_p_hint, 1);
         return;
     }
-
-    bot_draw_play(a, fb);
 }
 
 // ---------------------------------------------------------------------------

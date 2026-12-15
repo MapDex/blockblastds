@@ -94,20 +94,26 @@ Key VRAM facts from the Backgrounds tutorial:
   self-contained.
 - The static gradient, right-hand panel cards/labels, background decor and the
   normal zero-danger board frame/empty cells are pre-rendered once into a
-  96 KB RAM template.  The canvas starts as a copy of that template, and during
-  normal play only the regions that were dynamic last frame (previous
-  occupied/ghost/clearing cells, floating ghost rect, HUD value boxes and FPS
-  readout) are restored from the template before drawing the new frame.
-  Full-template copies are kept only for title/pause/game-over transitions and
-  the first play frame; danger heat, screen shake and line-clear effects use
-  targeted restores and incremental redraws.  This removes the 13 ms/frame
-  full-screen copy that dominated real-hardware frame time.
-- The bottom screen uses the same incremental scheme: previous aim-grid
-  dynamic cells, previous tray-piece/return/drag rectangles and a changed
-  selected slot are restored from `s_botTemplate`, then only occupied aim
-  cells, ghost, tray pieces and drag piece are redrawn.  Full-template copies
-  remain for title/pause/game-over and the first play frame; danger heat
-  redraws the aim-grid overlay in place.
+  96 KB RAM template.  Resting placed blocks are **cached on the canvas**:
+  `s_topCellColor[8][8]` records the block colour currently drawn in each
+  cell, and only cells whose block changed (new placement, clear, colour
+  change), cells touched by transient overlays (ghost, line preview, clearing
+  cells, placement pop) or cells intersecting restored effect boxes are
+  restored from the template and redrawn.  Unchanged crowded boards therefore
+  cost no per-block redraws.
+- Danger heat no longer erases/redraws the whole board: the template's inner
+  board is already the same dark colour, so only the outer frame ring
+  (`round_rect_ring16`), the heated empty cells and the halo strips (restored
+  from the template first to avoid alpha accumulation) are updated each frame.
+  Occupied blocks stay cached.  On the frame danger ends, the normal
+  frame/empty cells are restored once.  Full-template copies are kept only for
+  title/pause/game-over transitions and the first play frame.
+- The bottom screen uses the same cached-block scheme for the aim grid
+  (`s_botCellColor[8][8]`): only changed/ghost cells are restored and redrawn;
+  danger heat redraws only the aim-frame ring and heated empty cells in place.
+  Previous tray-piece/return/drag rectangles and a changed selected slot are
+  restored from `s_botTemplate`; tray pieces and the drag piece are redrawn on
+  top.
 - Translucent ghost previews are pre-blended once against the empty-cell
   background and drawn with opaque 32-bit spans (`draw_block16_faded`), so
   dragging does not alpha-blend thousands of pixels per frame.
