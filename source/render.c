@@ -1387,7 +1387,7 @@ static void over_reveal_level(u16 *fb, const u16 *tgt, int level)
 
 static int s_overReveal;
 static int s_overTopStage;
-static int s_overBotStage;
+static bool s_overBotUiDrawn;
 static uint32_t s_overDrawnScore;
 
 // ---------------------------------------------------------------------------
@@ -1482,6 +1482,22 @@ static bool s_topPrevFullBoard;
 static bool s_topPrevEffects;
 static uint64_t s_topPrevCells;
 static DirtyRect s_topPrevFloat;
+static bool s_fpsBoxDrawn;
+static uint32_t s_topHudScore;
+static uint32_t s_topHudBest;
+static int s_topHudCombo;
+static bool s_topHudNewBest;
+static bool s_topHudValid;
+
+static void top_draw_fps(u16 *fb, const App *a)
+{
+    if (!a->showFps)
+        return;
+    char fpsTxt[16];
+    snprintf(fpsTxt, sizeof(fpsTxt), "%d FPS", a->fpsShown);
+    text_top_shadow(fb, fpsTxt, TOP_W - 4, 2, BB_FONT_SMALL,
+                    rgb555(255, 240, 120), rgb555(8, 10, 30), 2);
+}
 
 static void top_title_bg(u16 *fb)
 {
@@ -1507,6 +1523,13 @@ static void top_draw_gameover_ui(App *a, u16 *fb)
     // blurred/darkened image once overT >= OVER_FADE_TIME).
     if (a->overT < OVER_FADE_TIME)
         return;
+
+    // Optional FPS meter: restore its small box from the blurred target and
+    // redraw it (toggling with SELECT works here too).
+    if (a->showFps || s_fpsBoxDrawn)
+        restore_tpl_rect(fb, s_overTopTgt, TOP_W - 90, 0, 90, 19);
+    top_draw_fps(fb, a);
+    s_fpsBoxDrawn = a->showFps;
 
     if (a->overT <= FX(1.2f))
         return;
@@ -1561,6 +1584,8 @@ static void draw_top(App *a, u16 *fb)
         top_draw_overlays(a, fb);
         top_draw_particles(fb);
         top_draw_popups(fb);
+        top_draw_fps(fb, a);
+        s_fpsBoxDrawn = a->showFps;
         return;
     }
 
@@ -1582,6 +1607,8 @@ static void draw_top(App *a, u16 *fb)
         top_draw_overlays(a, fb);
         top_draw_particles(fb);
         top_draw_popups(fb);
+        top_draw_fps(fb, a);
+        s_fpsBoxDrawn = a->showFps;
         return;
     }
 
@@ -1590,6 +1617,14 @@ static void draw_top(App *a, u16 *fb)
     bool dangerOrShake = (a->danger != 0 || s_shakeX != 0 || s_shakeY != 0);
     bool needFull = !s_topPlayActive || effects || s_topPrevEffects ||
                     dangerOrShake || s_topPrevFullBoard;
+
+    // HUD values only need redrawing when one of them changed or when a
+    // pulsing effect (combo hot / new best) is active.
+    bool hudPulse = (a->g.combo >= 2) || a->newBest;
+    bool hudSame = s_topHudValid && s_topHudScore == a->scoreDisp &&
+                   s_topHudBest == a->g.best && s_topHudCombo == a->g.combo &&
+                   s_topHudNewBest == a->newBest;
+    bool drawHud = needFull || !hudSame || hudPulse;
 
     if (needFull) {
         dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
@@ -1613,20 +1648,32 @@ static void draw_top(App *a, u16 *fb)
                              s_topPrevFloat.y, s_topPrevFloat.w,
                              s_topPrevFloat.h);
 
-        // HUD value boxes.
-        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
-                         PANEL_SCORE_Y + 20, PANEL_W - 4, PANEL_SCORE_H - 22);
-        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
-                         PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 22);
-        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
-                         PANEL_COMBO_Y + 22, PANEL_W - 4, PANEL_COMBO_H - 24);
+        if (drawHud) {
+            restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                             PANEL_SCORE_Y + 20, PANEL_W - 4, PANEL_SCORE_H - 22);
+            restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                             PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 22);
+            restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                             PANEL_COMBO_Y + 22, PANEL_W - 4, PANEL_COMBO_H - 24);
+        }
+        if (a->showFps || s_fpsBoxDrawn)
+            restore_tpl_rect(fb, s_topTemplate, TOP_W - 90, 0, 90, 19);
     }
 
     top_draw_board(a, fb);
-    top_draw_hud(a, fb);
+    if (drawHud) {
+        top_draw_hud(a, fb);
+        s_topHudScore = a->scoreDisp;
+        s_topHudBest = a->g.best;
+        s_topHudCombo = a->g.combo;
+        s_topHudNewBest = a->newBest;
+        s_topHudValid = true;
+    }
     top_draw_praise(fb, a);
     top_draw_particles(fb);
     top_draw_popups(fb);
+    top_draw_fps(fb, a);
+    s_fpsBoxDrawn = a->showFps;
 
     s_topPrevCells = top_dynamic_cells(a);
     s_topPrevFloat = top_float_rect(a);
@@ -1870,27 +1917,17 @@ static int s_botPrevSel;
 
 static void bot_draw_gameover_ui(App *a, u16 *fb)
 {
-    // Blur dissolve is driven by render_frame(); draw the bottom UI only once
-    // the background has fully blurred (and only when its stage changes).
+    // Blur dissolve is driven by render_frame(); the bottom screen shows only
+    // the blurred playfield until the PLAY AGAIN button appears at 1.4 s.
     if (a->overT < OVER_FADE_TIME)
         return;
 
-    if (a->overT > FX(1.4f)) {
-        if (s_overBotStage < 2) {
-            if (s_overBotStage == 1) {
-                // Erase the "NONE OF YOUR PIECES FIT" line from the backdrop.
-                restore_tpl_rect(fb, s_overBotTgt, 0, 82, BOT_W, 24);
-            }
-            draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
-                          "PLAY AGAIN", "A", true);
-            text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,
-                     BB_FONT_SMALL, s_p_hint, 1);
-            s_overBotStage = 2;
-        }
-    } else if (s_overBotStage == 0) {
-        text_bot(fb, "NONE OF YOUR PIECES FIT", BOT_W / 2, 86,
-                 BB_FONT_SMALL, s_p_muted, 1);
-        s_overBotStage = 1;
+    if (a->overT > FX(1.4f) && !s_overBotUiDrawn) {
+        draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
+                      "PLAY AGAIN", "A", true);
+        text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,
+                 BB_FONT_SMALL, s_p_hint, 1);
+        s_overBotUiDrawn = true;
     }
 }
 
@@ -2010,11 +2047,13 @@ static void over_begin(App *a)
     bool savedInBounds = a->ghost.inBounds;
     bool savedDrag = a->drag.active;
     bool savedRet = a->ret.active;
+    bool savedShowFps = a->showFps;
 
     a->ghost.show = false;
     a->ghost.inBounds = false;
     a->drag.active = false;
     a->ret.active = false;
+    a->showFps = false;         // keep the FPS meter out of the blurred target
     a->state = ST_PLAY;
     draw_top(a, s_topCanvas);
     draw_bottom(a, s_botCanvas);
@@ -2023,6 +2062,8 @@ static void over_begin(App *a)
     a->ghost.inBounds = savedInBounds;
     a->drag.active = savedDrag;
     a->ret.active = savedRet;
+    a->showFps = savedShowFps;
+    s_fpsBoxDrawn = false;
 
     s_topPlayActive = false;
     s_botPlayActive = false;
@@ -2033,7 +2074,7 @@ static void over_begin(App *a)
 
     s_overReveal = 0;
     s_overTopStage = 0;
-    s_overBotStage = 0;
+    s_overBotUiDrawn = false;
     s_overDrawnScore = 0xFFFFFFFFu;
 }
 

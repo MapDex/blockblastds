@@ -614,6 +614,15 @@ int main(int argc, char **argv)
 
     input_init();
 
+    // Optional FPS meter (toggled with SELECT): free-running TIMER3 at
+    // 32.7 kHz.  TIMER0/1 are reserved for cpuStartTiming() in save_flush();
+    // TIMER2 is libnds' system counter and TIMER3 is free (no DSWiFi here).
+    // Sample once every 15 rendered frames.
+    TIMER_DATA(3) = 0;
+    TIMER3_CR = TIMER_ENABLE | ClockDivider_1024;
+    uint16_t fpsLast = (uint16_t)TIMER3_DATA;
+    uint16_t fpsFrames = 0;
+
     // Draw the first frame into the hidden buffer; the loop presents it on
     // the first VBlank before doing anything else.
     render_frame(&app);
@@ -626,6 +635,10 @@ int main(int argc, char **argv)
 
         InputState in;
         input_poll(&in);
+
+        // SELECT toggles the optional FPS readout in every state.
+        if (in.down & KEY_SELECT)
+            app.showFps = !app.showFps;
 
         // Closing the lid enters sleep automatically in libnds.  Pause and
         // flush the save on the frame the lid closes so nothing is lost.
@@ -653,6 +666,16 @@ int main(int argc, char **argv)
         }
 
         render_frame(&app);
+
+        if (++fpsFrames >= 15) {
+            uint16_t now = (uint16_t)TIMER3_DATA;
+            uint16_t dt = (uint16_t)(now - fpsLast);
+            fpsLast = now;
+            if (dt)
+                app.fpsShown = (int)(((uint32_t)fpsFrames * 32728u +
+                                      (uint32_t)dt / 2u) / dt);
+            fpsFrames = 0;
+        }
     }
 
     save_mark();

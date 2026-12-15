@@ -9,6 +9,11 @@ Two 256×192 screens, 60 FPS, smooth UI text, drag-and-drop placement,
 line-clear particles, sound effects, and robust FAT saving on DS SD cards and
 DLDI flashcards.
 
+> **DSi mode recommended:** the game works noticeably better when run in DSi
+> mode, where it requests the 134 MHz ARM9 clock for extra rendering headroom.
+> It still runs in DS mode at 67 MHz, but DSi mode gives the smoothest 60 FPS
+> experience.
+
 ![Title screen](docs/title.png)
 ![Gameplay](docs/gameplay.png)
 
@@ -34,8 +39,10 @@ DLDI flashcards.
 - **60 FPS on real hardware**: static backgrounds, empty board/aim-grid cells,
   tray slots and decor are baked into templates, and gameplay only redraws and
   restores dirty regions instead of copying full 96 KB templates every frame.
-  DSi mode requests the 134 MHz ARM9 clock for extra headroom; DS mode runs at
-  the standard 67 MHz.
+  HUD boxes are only redrawn when their values change.  DSi mode requests the
+  134 MHz ARM9 clock for extra headroom; DS mode runs at the standard 67 MHz.
+- **Optional FPS meter**: press **SELECT** at any time to toggle the on-screen
+  `NN FPS` readout on or off.
 - **Animated game-over blur**: the final gameplay frame of both screens is
   blurred with a two-pass box blur, darkened, and dissolved in over ~0.75 s
   using a 64-level Bayer pattern; only the newly revealed pixels are copied
@@ -68,6 +75,7 @@ DLDI flashcards.
 | B | Cancel button-mode selection |
 | L / R (also Y for next) | Switch to the previous / next tray piece |
 | START | Pause / resume |
+| SELECT | Toggle the on-screen FPS counter |
 | X (title) | New Game when a saved game exists |
 | X (pause) | Restart |
 | Y (pause) | Save & Quit |

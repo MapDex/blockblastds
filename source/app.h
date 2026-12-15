@@ -109,6 +109,8 @@ typedef struct {
 
     uint32_t frame;                     // rendered frame counter
     fx_t time;                          // seconds since boot (Q16)
+    bool showFps;                       // SELECT toggles the on-screen FPS meter
+    int fpsShown;                       // measured frames per second
     fx_t danger;                        // 0..1 crowded-board tension, smoothed
     bool audioOk;
     bool overCelebrated;                // new-best confetti already fired
