@@ -25,6 +25,7 @@ void render_present(void);
 // Effects; positions are top-screen pixels and colours are 0xRRGGBB.
 void fx_burst(int x, int y, uint32_t rgb, int n);
 void fx_popup(int x, int y, const char *text, uint32_t rgb, int scale);
+void fx_popups_clear(void);
 void fx_shake(int amt);
 void fx_reset(void);
 uint32_t block_rgb(int colorIdx);

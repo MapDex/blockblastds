@@ -104,6 +104,9 @@ static void set_praise(const PlaceResult *r)
 {
     app.praise.sub[0] = 0;
     app.praise.main[0] = 0;
+    if (!app.popupsOn)
+        return;
+
     const char *m = NULL;
     uint32_t col = block_rgb(COL_CYAN);
     if (r->allClear) {
@@ -193,11 +196,13 @@ static void do_place(int slot, int gx, int gy)
         app.comboPulse = FX_ONE;
         set_praise(&r);
 
-        char ptxt[16];
-        snprintf(ptxt, sizeof(ptxt), "+%lu", (unsigned long)r.gained);
-        fx_popup(cxPix, cyPix - 14, ptxt,
-                 r.gained >= 300 ? block_rgb(COL_YELLOW) : 0xFFFFFFu,
-                 r.gained >= 300 ? 2 : 1);
+        if (app.popupsOn) {
+            char ptxt[16];
+            snprintf(ptxt, sizeof(ptxt), "+%lu", (unsigned long)r.gained);
+            fx_popup(cxPix, cyPix - 14, ptxt,
+                     r.gained >= 300 ? block_rgb(COL_YELLOW) : 0xFFFFFFu,
+                     r.gained >= 300 ? 2 : 1);
+        }
     }
 
     if (r.allClear) {
@@ -222,7 +227,8 @@ static void do_place(int slot, int gx, int gy)
     if (!hadBestAlready && app.g.score > prevBest && prevBest > 0 && !app.newBest) {
         app.newBest = true;
         audio_play(SFX_BEST, 100, 100);
-        fx_popup(TOP_W / 2, 62, "NEW BEST!", block_rgb(COL_YELLOW), 2);
+        if (app.popupsOn)
+            fx_popup(TOP_W / 2, 62, "NEW BEST!", block_rgb(COL_YELLOW), 2);
     }
 
     save_mark();
@@ -458,6 +464,19 @@ static void update_title(const InputState *in)
     }
 }
 
+static void toggle_popups(void)
+{
+    app.popupsOn = !app.popupsOn;
+    if (!app.popupsOn) {
+        app.praise.t = 0;
+        app.praise.dur = 0;
+        app.praise.main[0] = 0;
+        app.praise.sub[0] = 0;
+        fx_popups_clear();
+    }
+    audio_play(SFX_TICK, app.popupsOn ? 120 : 80, 100);
+}
+
 static void update_pause(const InputState *in)
 {
     bool touched = in->touchDown;
@@ -470,8 +489,12 @@ static void update_pause(const InputState *in)
                (touched && in_rect(in->touchX, in->touchY, BTN_X, BTN_PAUSE_Y(1),
                                    BTN_W, BTN_H))) {
         start_game(true);
-    } else if ((in->down & KEY_Y) ||
+    } else if ((in->down & KEY_L) ||
                (touched && in_rect(in->touchX, in->touchY, BTN_X, BTN_PAUSE_Y(2),
+                                   BTN_W, BTN_H))) {
+        toggle_popups();
+    } else if ((in->down & KEY_Y) ||
+               (touched && in_rect(in->touchX, in->touchY, BTN_X, BTN_PAUSE_Y(3),
                                    BTN_W, BTN_H))) {
         save_mark();
         save_flush();
@@ -590,6 +613,7 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof(app));
     app.state = ST_TITLE;
+    app.popupsOn = true;
 
     uint32_t seed = (uint32_t)time(NULL);
     game_init(&app.g, seed ? seed : 0x5EED1234u);

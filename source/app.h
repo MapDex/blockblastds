@@ -85,7 +85,7 @@ static inline void slot_center(int i, int *ox, int *oy)
 #define BTN_X            36
 #define BTN_W            184
 #define BTN_H            26
-#define BTN_PAUSE_Y(i)   (34 + 42 * (i))      // Resume, Restart, Save & Quit
+#define BTN_PAUSE_Y(i)   (24 + 34 * (i))      // Resume, Restart, Popups, Save & Quit
 #define BTN_OVER_X       32
 #define BTN_OVER_Y       108
 #define BTN_OVER_W       192
@@ -160,6 +160,7 @@ typedef struct {
     fx_t comboPulse;                    // 1 -> 0 after a clear
     fx_t overT;                         // game-over sequence clock (seconds)
     bool newBest;                       // set while celebrating a new best
+    bool popupsOn;                      // popup texts enabled (pause menu toggle)
     struct {
         char main[24];
         char sub[24];

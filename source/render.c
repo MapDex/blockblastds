@@ -578,6 +578,12 @@ void fx_popup(int x, int y, const char *text, uint32_t rgb, int scale)
     }
 }
 
+void fx_popups_clear(void)
+{
+    for (int i = 0; i < MAX_POPUPS; i++)
+        s_pop[i].on = 0;
+}
+
 void fx_shake(int amt)
 {
     fx_t a = FX_INT(amt);
@@ -962,8 +968,10 @@ static void top_draw_particles(u16 *fb)
     }
 }
 
-static void top_draw_popups(u16 *fb)
+static void top_draw_popups(u16 *fb, const App *a)
 {
+    if (!a->popupsOn)
+        return;
     for (int i = 0; i < MAX_POPUPS; i++) {
         Popup *p = &s_pop[i];
         if (!p->on)
@@ -979,9 +987,10 @@ static void top_draw_popups(u16 *fb)
     }
 }
 
+// Line-clear praise / combo banner text (toggled with the popups setting).
 static void top_draw_praise(u16 *fb, App *a)
 {
-    if (a->praise.dur <= 0 || a->praise.t >= a->praise.dur)
+    if (!a->popupsOn || a->praise.dur <= 0 || a->praise.t >= a->praise.dur)
         return;
     fx_t t = a->praise.t;
     fx_t dur = a->praise.dur;
@@ -997,7 +1006,6 @@ static void top_draw_praise(u16 *fb, App *a)
     int yoff = (in < FX_ONE) ? fx_to_int((FX_ONE - in) * 8) : 0;
     int cx = TOP_W / 2;
     u16 col = rgb555_c(a->praise.col);
-    // LARGE (28px) fits the widest string ("UNSTOPPABLE!") across the screen.
     text_top_a(fb, a->praise.main, cx + 2, 68 + yoff + 2, BB_FONT_LARGE,
                rgb555(8, 10, 30), 1, alpha255_to_32(alpha));
     text_top_a(fb, a->praise.main, cx, 68 + yoff, BB_FONT_LARGE, col, 1,
@@ -1466,7 +1474,7 @@ static bool fx_any_active(void)
 
 static bool top_effects_active(const App *a)
 {
-    if (a->praise.dur > 0 && a->praise.t < a->praise.dur)
+    if (a->popupsOn && a->praise.dur > 0 && a->praise.t < a->praise.dur)
         return true;
     return fx_any_active();
 }
@@ -1505,7 +1513,7 @@ static bool s_topHudValid;
 
 // Record the screen-space boxes of every effect drawn this frame so the next
 // frame can restore just those regions from the template (instead of recopying
-// the full screen while particles/popups/praise are active).
+// the full screen while particles/popups are active).
 static void top_record_effects(const App *a)
 {
     int n = 0;
@@ -1534,22 +1542,24 @@ static void top_record_effects(const App *a)
     s_prevPartCount = n;
 
     n = 0;
-    for (int i = 0; i < MAX_POPUPS; i++) {
-        const Popup *p = &s_pop[i];
-        if (!p->on)
-            continue;
-        int w = bb_text_width(p->font, p->text);
-        int lh = bb_fonts[p->font].line_height;
-        int x = fx_to_int(p->x);
-        int y = fx_to_int(p->y);
-        DirtyRect r = { x - w / 2 - 2, y - 2, w + 5, lh + 5, true };
-        if (n < MAX_POPUPS)
-            s_prevPopRects[n++] = r;
+    if (a->popupsOn) {
+        for (int i = 0; i < MAX_POPUPS; i++) {
+            const Popup *p = &s_pop[i];
+            if (!p->on)
+                continue;
+            int w = bb_text_width(p->font, p->text);
+            int lh = bb_fonts[p->font].line_height;
+            int x = fx_to_int(p->x);
+            int y = fx_to_int(p->y);
+            DirtyRect r = { x - w / 2 - 2, y - 2, w + 5, lh + 5, true };
+            if (n < MAX_POPUPS)
+                s_prevPopRects[n++] = r;
+        }
     }
     s_prevPopCount = n;
 
     s_prevPraiseRect.valid = false;
-    if (a->praise.dur > 0 && a->praise.t < a->praise.dur) {
+    if (a->popupsOn && a->praise.dur > 0 && a->praise.t < a->praise.dur) {
         fx_t t = a->praise.t;
         fx_t in = ease_out_back((fx_t)(((int64_t)t << 16) / FX(0.22f)));
         int yoff = (in < FX_ONE) ? fx_to_int((FX_ONE - in) * 8) : 0;
@@ -1735,7 +1745,7 @@ static void draw_top(App *a, u16 *fb)
         top_title_bg(fb);
         top_draw_overlays(a, fb);
         top_draw_particles(fb);
-        top_draw_popups(fb);
+        top_draw_popups(fb, a);
         top_draw_fps(fb, a);
         s_fpsBoxDrawn = a->showFps;
         return;
@@ -1758,7 +1768,7 @@ static void draw_top(App *a, u16 *fb)
         top_draw_praise(fb, a);
         top_draw_overlays(a, fb);
         top_draw_particles(fb);
-        top_draw_popups(fb);
+        top_draw_popups(fb, a);
         top_draw_fps(fb, a);
         s_fpsBoxDrawn = a->showFps;
         return;
@@ -1854,7 +1864,7 @@ static void draw_top(App *a, u16 *fb)
         }
         top_draw_praise(fb, a);
         top_draw_particles(fb);
-        top_draw_popups(fb);
+        top_draw_popups(fb, a);
         top_draw_fps(fb, a);
         s_fpsBoxDrawn = a->showFps;
 
@@ -2047,7 +2057,7 @@ static void draw_top(App *a, u16 *fb)
     }
     top_draw_praise(fb, a);
     top_draw_particles(fb);
-    top_draw_popups(fb);
+    top_draw_popups(fb, a);
     top_draw_fps(fb, a);
     s_fpsBoxDrawn = a->showFps;
 
@@ -2450,8 +2460,10 @@ static void draw_bottom(App *a, u16 *fb)
         text_bot(fb, "PAUSED", BOT_W / 2, 4, BB_FONT_SMALL, s_p_muted, 1);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(0), BTN_W, BTN_H, "RESUME", "A", false);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(1), BTN_W, BTN_H, "RESTART", "X", false);
-        draw_button16(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
-        text_bot(fb, "START: RESUME", BOT_W / 2, 168,
+        draw_button16(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H,
+                      a->popupsOn ? "POPUPS: ON" : "POPUPS: OFF", "L", false);
+        draw_button16(fb, BTN_X, BTN_PAUSE_Y(3), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
+        text_bot(fb, "START: RESUME   L: POPUPS", BOT_W / 2, 168,
                  BB_FONT_SMALL, s_p_hint, 1);
         return;
     }

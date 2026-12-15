@@ -64,15 +64,15 @@ sleep 0.40
 shot_emu t04_paused
 xdotool key --delay 100 Down
 sleep 0.30
-touch_click 128 47          # RESUME (touch)
+touch_click 128 37          # RESUME (touch)
 sleep 0.6
 shot_emu t05_resumed
-# Pause again and hit RESTART (second button, centre y=89).
+# Pause again and hit RESTART (second button, centre y=71).
 xdotool key --delay 100 Down
 sleep 0.40
 xdotool key --delay 100 Down
 sleep 0.30
-touch_click 128 89
+touch_click 128 71
 sleep 0.8
 shot_emu t06_restarted
 stop_emu

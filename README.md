@@ -25,9 +25,11 @@ DLDI flashcards.
   forgiving snap placement.
 - **Top screen (256×192)**: clean 16bpp direct-colour board with no header
   clutter, score ticker, best score, combo counter, particle bursts, score
-  popups, praise banners, danger glow and screen shake.  On game over, both
-  screens smoothly dissolve into an animated blurred, darkened backdrop so the
-  GAME OVER panel is easy to read.
+  score popups, line-clear praise/combo popup texts, danger glow and screen
+  shake.  Popup texts can be toggled on/off in the pause menu (on by default);
+  particles, cell flashes and screen shake remain active either way.  On game
+  over, both screens smoothly dissolve into an animated blurred, darkened
+  backdrop so the GAME OVER panel is easy to read.
 - **Bottom touchscreen (256×192, 16bpp)**: direct-colour single buffer with
   smooth alpha-blended text, gradients and shaded blocks, matching the top
   screen's look.  On the launch screen only a centred `TOUCH TO PLAY`
@@ -42,8 +44,8 @@ DLDI flashcards.
   Placed blocks are cached on the canvas so crowded boards do not redraw every
   block each frame; danger heat updates only the frame ring and empty cells.
   HUD boxes are only redrawn when their values change.  Line-clear explosions
-  keep the full particle/popup/praise/shake VFX while restoring only previous
-  effect bounding boxes instead of recopying the screen.  DSi mode requests the
+  keep the full particle/popup/shake VFX while restoring only previous effect
+  bounding boxes instead of recopying the screen.  DSi mode requests the
   134 MHz ARM9 clock for extra headroom; DS mode runs at the standard 67 MHz.
 - **Optional FPS meter**: press **SELECT** at any time to toggle the on-screen
   `NN FPS` readout on or off.
@@ -82,8 +84,9 @@ DLDI flashcards.
 | SELECT | Toggle the on-screen FPS counter |
 | X (title) | New Game when a saved game exists |
 | X (pause) | Restart |
+| L (pause) | Toggle popup texts (on by default) |
 | Y (pause) | Save & Quit |
-| Touch buttons | Title: Touch to Play; Pause: Resume / Restart / Save & Quit; Game Over: Play Again |
+| Touch buttons | Title: Touch to Play; Pause: Resume / Restart / Popups / Save & Quit; Game Over: Play Again |
 
 ## Scoring
 

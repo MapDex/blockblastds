@@ -158,8 +158,13 @@ Key VRAM facts from the Backgrounds tutorial:
   16 text popups, 160 clearing cells, screen shake.
 - Line-clear VFX are fully preserved and rendered incrementally: after drawing,
   `top_record_effects()` stores the screen-space bounding boxes of every active
-  particle, popup and praise banner; the next frame restores just those boxes
-  from the template before drawing the new positions.  Dying cells and line
+  particle and popup; the next frame restores just those boxes from the
+  template before drawing the new positions.  Popup texts — "+N" score
+  popups, "NEW BEST!", and the "GREAT!" / "AMAZING!" / "UNSTOPPABLE!" /
+  "ALL CLEAR!" / "COMBO X" praise banners — are a toggleable feature, ON by
+  default.  In the pause menu, L or the `POPUPS: ON/OFF` touch button toggles
+  them; turning them off clears active popup/praise text without touching
+  particles, cell flashes, sounds or screen shake.  Dying cells and line
   previews are part of the dynamic-cell mask.  Screen shake restores the union
   of the previous and current shifted board bounding boxes (including halo
   margin) from the template and redraws the shifted board, and danger heat
@@ -222,7 +227,7 @@ The UI uses an anti-aliased proportional font baked from **DejaVu Sans Bold**
 - 12 px — small labels/hints
 - 16 px - body, buttons, score/best/combo values
 - 20 px - title-screen best line, centred `TOUCH TO PLAY`
-- 28 px — title-screen logo, praise banners, PAUSED / GAME OVER
+- 28 px - title-screen logo, popup praise banners (when popups enabled), GAME OVER
 
 Both screens now use 16bpp direct colour, so every glyph coverage mask is
 alpha-blended into the bitmap on the top and bottom screens alike.  The bottom
@@ -248,6 +253,7 @@ normal builds do not require Python or Pillow.
   - A: place the ghost piece.  B: cancel button-mode selection.
   - L / R (and Y): cycle to the previous / next available tray piece.
   - START: pause / resume.  SELECT: toggle the on-screen FPS meter.
+  - L (pause menu) or the POPUPS touch button: toggle popup texts (on by default).
   - The launch screen's centred `TOUCH TO PLAY` prompt is the only bottom
     screen element, and the top launch screen has no second touch prompt
     (logo, `FOR NINTENDO DS`, best score and `MADE BY MAPDEX` only); pause and
