@@ -98,15 +98,16 @@ Key VRAM facts from the Backgrounds tutorial:
   normal play only the regions that were dynamic last frame (previous
   occupied/ghost/clearing cells, floating ghost rect, HUD value boxes and FPS
   readout) are restored from the template before drawing the new frame.
-  Full-template copies are kept for title/pause/game-over transitions, danger
-  heat, screen shake, line-clear/particle effects and the first play frame.
-  This removes the 13 ms/frame full-screen copy that dominated real-hardware
-  frame time.
+  Full-template copies are kept only for title/pause/game-over transitions and
+  the first play frame; danger heat, screen shake and line-clear effects use
+  targeted restores and incremental redraws.  This removes the 13 ms/frame
+  full-screen copy that dominated real-hardware frame time.
 - The bottom screen uses the same incremental scheme: previous aim-grid
   dynamic cells, previous tray-piece/return/drag rectangles and a changed
   selected slot are restored from `s_botTemplate`, then only occupied aim
   cells, ghost, tray pieces and drag piece are redrawn.  Full-template copies
-  remain for title/pause/game-over, danger heat and the first play frame.
+  remain for title/pause/game-over and the first play frame; danger heat
+  redraws the aim-grid overlay in place.
 - Translucent ghost previews are pre-blended once against the empty-cell
   background and drawn with opaque 32-bit spans (`draw_block16_faded`), so
   dragging does not alpha-blend thousands of pixels per frame.
@@ -149,6 +150,15 @@ Key VRAM facts from the Backgrounds tutorial:
 - Rounded rectangles use a small precomputed corner-inset table.
 - Effects use fixed-size pools (no malloc in the game loop): 160 particles,
   16 text popups, 160 clearing cells, screen shake.
+- Line-clear VFX are fully preserved and rendered incrementally: after drawing,
+  `top_record_effects()` stores the screen-space bounding boxes of every active
+  particle, popup and praise banner; the next frame restores just those boxes
+  from the template before drawing the new positions.  Dying cells and line
+  previews are part of the dynamic-cell mask.  Screen shake restores the union
+  of the previous and current shifted board bounding boxes (including halo
+  margin) from the template and redraws the shifted board, and danger heat
+  redraws the heated frame/empty cells in place with one template restore when
+  danger ends.  None of these states fall back to a full-screen template copy.
 - Gameplay/UI timers and easing use Q16.16 fixed point (the ARM9 has no FPU).
   The only floating-point call in the per-frame path is inside the portable
   `game_snap()` helper.

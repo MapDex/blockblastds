@@ -993,15 +993,6 @@ static void top_draw_board(App *a, u16 *fb)
     // screen shake switches to the full dynamic board draw below.
     bool boardStatic = (dg == 0 && sx == 0 && sy == 0);
     if (!boardStatic) {
-        if (sx != 0 || sy != 0) {
-            // Erase the baked board at its original position before drawing
-            // the shaken copy shifted.
-            for (int y = 0; y < TOP_H; y++) {
-                memcpy(fb + y * TOP_STRIDE, s_topTemplate + y * TOP_STRIDE,
-                       168 * sizeof(u16));
-            }
-        }
-
         // Danger halo: a few hollow rounded rings rather than a filled glow,
         // so crowded boards stay cheap to draw.
         if (dg > FX(0.02f)) {
@@ -1480,15 +1471,85 @@ static DirtyRect top_float_rect(const App *a)
 
 static bool s_topPlayActive;
 static bool s_topPrevFullBoard;
-static bool s_topPrevEffects;
 static uint64_t s_topPrevCells;
 static DirtyRect s_topPrevFloat;
+static int s_topPrevShakeX, s_topPrevShakeY;
+static DirtyRect s_prevPartRects[MAX_PARTICLES];
+static int s_prevPartCount;
+static DirtyRect s_prevPopRects[MAX_POPUPS];
+static int s_prevPopCount;
+static DirtyRect s_prevPraiseRect;
 static bool s_fpsBoxDrawn;
 static uint32_t s_topHudScore;
 static uint32_t s_topHudBest;
 static int s_topHudCombo;
 static bool s_topHudNewBest;
 static bool s_topHudValid;
+
+// Record the screen-space boxes of every effect drawn this frame so the next
+// frame can restore just those regions from the template (instead of recopying
+// the full screen while particles/popups/praise are active).
+static void top_record_effects(const App *a)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_PARTICLES; i++) {
+        const Particle *p = &s_part[i];
+        if (!p->on)
+            continue;
+        int x = fx_to_int(p->x);
+        int y = fx_to_int(p->y);
+        DirtyRect r;
+        if (p->kind == 0) {
+            int sz = fx_to_int(p->size);
+            int hs = (sz + 1) / 2;
+            r.x = x - hs - 2; r.y = y - hs - 2;
+            r.w = sz + 4; r.h = sz + 4;
+        } else {
+            int rad = (fx_to_int(p->size * 6) + 5) / 10;
+            if (rad < 1) rad = 1;
+            r.x = x - rad - 2; r.y = y - rad - 2;
+            r.w = rad * 2 + 5; r.h = rad * 2 + 5;
+        }
+        r.valid = true;
+        if (n < MAX_PARTICLES)
+            s_prevPartRects[n++] = r;
+    }
+    s_prevPartCount = n;
+
+    n = 0;
+    for (int i = 0; i < MAX_POPUPS; i++) {
+        const Popup *p = &s_pop[i];
+        if (!p->on)
+            continue;
+        int w = bb_text_width(p->font, p->text);
+        int lh = bb_fonts[p->font].line_height;
+        int x = fx_to_int(p->x);
+        int y = fx_to_int(p->y);
+        DirtyRect r = { x - w / 2 - 2, y - 2, w + 5, lh + 5, true };
+        if (n < MAX_POPUPS)
+            s_prevPopRects[n++] = r;
+    }
+    s_prevPopCount = n;
+
+    s_prevPraiseRect.valid = false;
+    if (a->praise.dur > 0 && a->praise.t < a->praise.dur) {
+        fx_t t = a->praise.t;
+        fx_t in = ease_out_back((fx_t)(((int64_t)t << 16) / FX(0.22f)));
+        int yoff = (in < FX_ONE) ? fx_to_int((FX_ONE - in) * 8) : 0;
+        int w = bb_text_width(BB_FONT_LARGE, a->praise.main);
+        int h = bb_fonts[BB_FONT_LARGE].line_height;
+        if (a->praise.sub[0]) {
+            int sw = bb_text_width(BB_FONT_BODY, a->praise.sub);
+            if (sw > w) w = sw;
+            h = 104 + yoff + bb_fonts[BB_FONT_BODY].line_height - (68 + yoff);
+        }
+        s_prevPraiseRect.x = TOP_W / 2 - w / 2 - 3;
+        s_prevPraiseRect.y = 68 + yoff - 2;
+        s_prevPraiseRect.w = w + 6;
+        s_prevPraiseRect.h = h + 5;
+        s_prevPraiseRect.valid = true;
+    }
+}
 
 static void top_draw_fps(u16 *fb, const App *a)
 {
@@ -1579,7 +1640,6 @@ static void draw_top(App *a, u16 *fb)
 {
     if (a->state == ST_TITLE) {
         s_topPlayActive = false;
-        s_topPrevEffects = false;
         s_topPrevFullBoard = false;
         top_title_bg(fb);
         top_draw_overlays(a, fb);
@@ -1613,23 +1673,41 @@ static void draw_top(App *a, u16 *fb)
         return;
     }
 
-    // Normal gameplay: incremental dirty-region update.
-    bool effects = top_effects_active(a);
-    bool dangerOrShake = (a->danger != 0 || s_shakeX != 0 || s_shakeY != 0);
-    bool needFull = !s_topPlayActive || effects || s_topPrevEffects ||
-                    dangerOrShake || s_topPrevFullBoard;
+    // Normal gameplay: incremental dirty-region update.  Effects (particles,
+    // popups, praise), dying cells, shake and danger are all handled with small
+    // dirty rects instead of falling back to a full-screen template copy.
+    bool needFull = !s_topPlayActive;
+    bool fullBoard = (a->danger != 0 || s_shakeX != 0 || s_shakeY != 0);
+    bool effectsNow = top_effects_active(a);
+    bool effectsPrev = (s_prevPartCount > 0 || s_prevPopCount > 0 ||
+                        s_prevPraiseRect.valid);
 
-    // HUD values only need redrawing when one of them changed or when a
-    // pulsing effect (combo hot / new best) is active.
+    // HUD values only need redrawing when one of them changed, a pulsing
+    // effect is active, or effects/board-shake may have painted over the panel.
     bool hudPulse = (a->g.combo >= 2) || a->newBest;
     bool hudSame = s_topHudValid && s_topHudScore == a->scoreDisp &&
                    s_topHudBest == a->g.best && s_topHudCombo == a->g.combo &&
                    s_topHudNewBest == a->newBest;
-    bool drawHud = needFull || !hudSame || hudPulse;
+    bool drawHud = needFull || !hudSame || hudPulse || fullBoard ||
+                   s_topPrevFullBoard || effectsNow || effectsPrev;
 
     if (needFull) {
         dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
     } else {
+        // Restore previous frame's effect boxes from the template.
+        for (int i = 0; i < s_prevPartCount; i++)
+            restore_tpl_rect(fb, s_topTemplate, s_prevPartRects[i].x,
+                             s_prevPartRects[i].y, s_prevPartRects[i].w,
+                             s_prevPartRects[i].h);
+        for (int i = 0; i < s_prevPopCount; i++)
+            restore_tpl_rect(fb, s_topTemplate, s_prevPopRects[i].x,
+                             s_prevPopRects[i].y, s_prevPopRects[i].w,
+                             s_prevPopRects[i].h);
+        if (s_prevPraiseRect.valid)
+            restore_tpl_rect(fb, s_topTemplate, s_prevPraiseRect.x,
+                             s_prevPraiseRect.y, s_prevPraiseRect.w,
+                             s_prevPraiseRect.h);
+
         // Erase previous frame's dynamic board cells from the template.
         uint64_t pm = s_topPrevCells;
         while (pm) {
@@ -1648,6 +1726,30 @@ static void draw_top(App *a, u16 *fb)
             restore_tpl_rect(fb, s_topTemplate, s_topPrevFloat.x,
                              s_topPrevFloat.y, s_topPrevFloat.w,
                              s_topPrevFloat.h);
+
+        // Screen shake moves the whole board: restore the union of the old and
+        // new board bounding boxes (including the danger-halo margin) from the
+        // template.  Without shake, a frame where danger just ended needs one
+        // restore of the normal board area to clear the heated frame/cells.
+        int prevSx = s_topPrevShakeX, prevSy = s_topPrevShakeY;
+        if (s_shakeX || s_shakeY || prevSx || prevSy) {
+            int minSx = s_shakeX < prevSx ? s_shakeX : prevSx;
+            int maxSx = s_shakeX > prevSx ? s_shakeX : prevSx;
+            int minSy = s_shakeY < prevSy ? s_shakeY : prevSy;
+            int maxSy = s_shakeY > prevSy ? s_shakeY : prevSy;
+            if (minSx > 0) minSx = 0;
+            if (maxSx < 0) maxSx = 0;
+            if (minSy > 0) minSy = 0;
+            if (maxSy < 0) maxSy = 0;
+            int rx0 = 0 + minSx;
+            int rx1 = 176 + maxSx;      // board + right halo margin
+            int ry0 = 0 + minSy;
+            int ry1 = TOP_H + maxSy;
+            restore_tpl_rect(fb, s_topTemplate, rx0, ry0,
+                             rx1 - rx0, ry1 - ry0);
+        } else if (s_topPrevFullBoard && !fullBoard) {
+            restore_tpl_rect(fb, s_topTemplate, 0, 0, 176, TOP_H);
+        }
 
         if (drawHud) {
             restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
@@ -1678,8 +1780,10 @@ static void draw_top(App *a, u16 *fb)
 
     s_topPrevCells = top_dynamic_cells(a);
     s_topPrevFloat = top_float_rect(a);
-    s_topPrevFullBoard = dangerOrShake;
-    s_topPrevEffects = effects;
+    s_topPrevFullBoard = fullBoard;
+    s_topPrevShakeX = s_shakeX;
+    s_topPrevShakeY = s_shakeY;
+    top_record_effects(a);
     s_topPlayActive = true;
 }
 

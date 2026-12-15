@@ -39,7 +39,9 @@ DLDI flashcards.
 - **60 FPS on real hardware**: static backgrounds, empty board/aim-grid cells,
   tray slots and decor are baked into templates, and gameplay only redraws and
   restores dirty regions instead of copying full 96 KB templates every frame.
-  HUD boxes are only redrawn when their values change.  DSi mode requests the
+  HUD boxes are only redrawn when their values change.  Line-clear explosions
+  keep the full particle/popup/praise/shake VFX while restoring only previous
+  effect bounding boxes instead of recopying the screen.  DSi mode requests the
   134 MHz ARM9 clock for extra headroom; DS mode runs at the standard 67 MHz.
 - **Optional FPS meter**: press **SELECT** at any time to toggle the on-screen
   `NN FPS` readout on or off.
