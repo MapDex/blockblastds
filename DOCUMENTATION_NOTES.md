@@ -51,7 +51,7 @@ reference implementations for the exact API calls.
 ```
 VRAM A (128 KB, 0x06000000)  Top screen, 16bpp bitmap buffer 0
 VRAM B (128 KB, 0x06020000)  Top screen, 16bpp bitmap buffer 1
-VRAM C (128 KB, 0x06200000)  Bottom screen, 8bpp bitmap, 2 × 64 KB buffers
+VRAM C (128 KB, 0x06200000)  Bottom screen, 16bpp bitmap, single buffer
 VRAM D-I                     unused (LCDC)
 ```
 
@@ -69,7 +69,8 @@ Key VRAM facts from the Backgrounds tutorial:
 - The top screen has two banks available (A and B) for two 16bpp buffers.
 - The sub engine background VRAM slot is only 128 KB total (`VRAM_C` or
   `VRAM_H`+`VRAM_I`), so two 16bpp buffers do not fit.  The bottom screen
-  therefore uses two 8bpp buffers inside `VRAM_C`.
+  therefore uses one 16bpp buffer in `VRAM_C` (single-buffered) and copies a
+  16bpp main-RAM canvas into it during VBlank.
 
 ---
 
@@ -100,31 +101,30 @@ Key VRAM facts from the Backgrounds tutorial:
   12 px for very long bests) so its numbers stay inside the card.  COMBO uses
   the 16 px font so the counter sits comfortably inside its window.
 
-### Bottom screen — 8bpp paletted, double buffered
+### Bottom screen - 16bpp direct colour, single-buffered
 
 - `videoSetModeSub(MODE_5_2D)`,
-  `bgInitHiddenSub(2, BgType_Bmp8, BgSize_B8_256x256, 0, 0)`.
-- Both 64 KB halves of VRAM C are used; `bgSetMapBase(bg, 0 or 4)` flips them.
-- The palette (168 entries used out of 256) is built once at boot and copied to
-  `BG_PALETTE_SUB`.  Index 0 doubles as backdrop colour
-  (`setBackdropColorSub`).
-- **VRAM store-width caveat:** the DS VRAM bus accepts 16/32-bit stores
-  reliably, but lone 8-bit stores to VRAM can be dropped (observed during
-  development while writing text pixel-by-pixel into the 8bpp bitmap).  The
-  renderer therefore draws the bottom frame into a 48 KB 8bpp **main-RAM
-  canvas** (`s_botCanvas`) using normal byte stores, then copies the finished
-  image to the hidden VRAM buffer with one aligned `memcpy()`.  This is both
-  correct on hardware and fast because drawing happens in cached RAM.
+  `bgInitHiddenSub(2, BgType_Bmp16, BgSize_B16_256x256, 0, 0)`.
+- One 16bpp 256×256 bitmap in VRAM C (128 KB) at map base 0.  A second 16bpp
+  buffer does not fit in the sub engine's 128 KB BG VRAM, so there is no page
+  flip on this screen.
+- The frame is drawn into a 96 KB 16bpp **main-RAM canvas** (`s_botCanvas`,
+  256×192) using the same 16bpp primitives, alpha blending and anti-aliased
+  text as the top screen.  `render_present()` copies the finished canvas into
+  VRAM C with one aligned `memcpy()` immediately after `swiWaitForVBlank()`.
+- **Timing note:** the VBlank copy of ~96 KB is timing-tight.  If it ever
+  overran VBlank on real hardware the sub engine could display a torn frame;
+  this is the trade-off for getting 16bpp colour on the bottom screen.
 
 ### Blocks, panels and effects
 
 - Blocks are drawn procedurally with shaded bevel bands: top light, left/right
-  side bands and a darker bottom band, plus a two-step face gradient.  On the
-  8bpp screen the face uses precomputed "high" and "base" palette entries.
+  side bands and a darker bottom band, plus a smooth face gradient.  Both
+  screens now use the same 16bpp block renderer; dimmed/unfittable bottom
+  pieces use alpha blending instead of precomputed 8bpp blend entries.
 - Rounded rectangles use a small precomputed corner-inset table.
 - Effects use fixed-size pools (no malloc in the game loop): 160 particles,
-  16 text popups, 160 clearing cells, screen shake.  Palette colours for the
-  bottom screen are precomputed for normal/dim pieces.
+  16 text popups, 160 clearing cells, screen shake.
 - Gameplay/UI timers and easing use Q16.16 fixed point (the ARM9 has no FPU).
   The only floating-point call in the per-frame path is inside the portable
   `game_snap()` helper.
@@ -142,8 +142,8 @@ Key VRAM facts from the Backgrounds tutorial:
 - Danger glow: the top-screen board frame blends toward red with the pulsed
   heat value, and three hollow halo rings around the board use a Q16→alpha
   calculation (`heat * FX(44/i) >> 32`) so their opacity follows the same
-  pulse.  The bottom screen mirrors the effect through eight precomputed
-  palette heat levels.
+  pulse.  The bottom screen mirrors the effect with continuous 16bpp colour
+  mixes for the frame and empty cells, so it also pulses smoothly.
 - Game-over blur: once the game-over veil starts (`overT > 0.9 s`) the top
   frame (board, HUD and backdrop) is captured once and blurred in place, then
   reused for every frame of the game-over panel.  The blur is a two-pass
@@ -163,11 +163,9 @@ The UI uses an anti-aliased proportional font baked from **DejaVu Sans Bold**
 - 20 px — score value, title-screen best line, centred `TOUCH TO PLAY`
 - 28 px — title-screen logo, praise banners, PAUSED / GAME OVER
 
-Top screen text blends each glyph's 8-bit coverage mask into the 16bpp bitmap.
-On the 8bpp bottom screen, ordered dithering of small glyphs looked broken and
-was replaced with a fixed coverage threshold that produces clean, solid stems
-from the same proportional masks.  This keeps every bottom-screen label crisp
-and readable over any background colour.
+Both screens now use 16bpp direct colour, so every glyph coverage mask is
+alpha-blended into the bitmap on the top and bottom screens alike.  The bottom
+text is smooth and anti-aliased with no dithering or hard coverage cutoff.
 
 The generated atlas (`source/font.h`, `source/font_atlas.c`) is checked in;
 normal builds do not require Python or Pillow.
@@ -271,9 +269,9 @@ normal builds do not require Python or Pillow.
 - Build outputs are `BlockBlastDS.nds` (plus `build/BlockBlastDS.elf`, `.map`,
   and the generated soundbank).  The ROM is a standard Nintendo DS image that
   boots on DS hardware, flashcarts, and DeSmuME.
-- The current release ELF is about 310 KB text/data with about 415 KB static
-  BSS (including the two 96 KB game-over blur buffers).  It fits comfortably
-  under the 4 MB DS limit.
+- The current ELF is about 308 KB text/data with about 512 KB static BSS
+  (including the two 96 KB game-over blur buffers and the two 16bpp bottom
+  screen buffers).  It fits comfortably under the 4 MB DS limit.
 - Parallel-make race fix: the stock makefile lets `audio.c` start as soon as
   `soundbank.h` exists, while `soundbank_bin.h` is emitted by the
   `soundbank.c.o` recipe.  The Makefile adds an explicit dependency from

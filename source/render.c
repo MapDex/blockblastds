@@ -12,10 +12,12 @@
 //
 // MODE_5_2D gives layers 2/3 extended bitmap backgrounds on both engines.
 // Main engine (top): 16bpp bitmaps, 128KB each, VRAM A at 0x06000000 and
-// VRAM B at 0x06020000 (map base 0 and 8).  Sub engine (bottom): 8bpp
-// bitmaps, 64KB each, both halves of VRAM C at 0x06200000/0x06210000
-// (map base 0 and 4).  These are the exact allocations documented in the
-// BlocksDS "Backgrounds" tutorial and the bg_bmp_16bit / bg_bmp_8bit examples.
+// VRAM B at 0x06020000 (map base 0 and 8), double-buffered.
+// Sub engine (bottom): 16bpp 256x256 bitmap in VRAM C at 0x06200000 (128KB,
+// map base 0).  The sub engine only has one 128KB BG bitmap slot, so a second
+// 16bpp buffer does not fit: the screen is single-buffered.  Drawing is
+// done into a 16bpp main-RAM canvas and copied to VRAM C at the start of
+// VBlank by render_present().
 // ---------------------------------------------------------------------------
 #define TOP_STRIDE  256
 #define BOT_STRIDE  256
@@ -23,9 +25,8 @@
 #define BOT_PIXELS  (BOT_STRIDE * BOT_H)
 
 static u16 *s_topBuf[2];
-static u8 *s_botBuf[2];
+static u16 *s_botVram;
 static int s_topFront;
-static int s_botFront;
 static int s_topBg;
 static int s_botBg;
 
@@ -33,13 +34,12 @@ static int s_botBg;
 // optimised libnds memcpy() is cheaper than recomputing gradients and card
 // borders on every frame.
 static u16 s_topTemplate[TOP_PIXELS] __attribute__((aligned(4)));
-static u8 s_botTemplate[BOT_PIXELS] __attribute__((aligned(4)));
+static u16 s_botTemplate[BOT_PIXELS] __attribute__((aligned(4)));
 
-// Main RAM canvas for the 8bpp bottom screen.  The DS VRAM bus accepts 16/32
-// bit stores reliably, but not lone 8-bit stores, so all paletted drawing is
-// done here in cached RAM and copied to the hidden VRAM buffer as one aligned
-// block at the end of the frame.
-static u8 s_botCanvas[BOT_PIXELS] __attribute__((aligned(4)));
+// Main RAM 16bpp canvas for the single-buffered bottom screen.  Drawing happens
+// in cached RAM (full alpha blending, smooth text and gradients), then the
+// visible 256x192 rows are copied to VRAM C during VBlank.
+static u16 s_botCanvas[BOT_PIXELS] __attribute__((aligned(4)));
 
 // ---------------------------------------------------------------------------
 // Palette and colour helpers
@@ -243,174 +243,41 @@ static void fill_circle16(u16 *fb, int cx, int cy, int r, u16 col, int a32)
 }
 
 // ---------------------------------------------------------------------------
-// Bottom-screen (8bpp) primitives.  Everything drawn here uses one of the 256
-// palette entries built by palette_init(); index 0 is the backdrop colour.
+// Bottom-screen colours (16bpp direct colour, same BGR555 format as top)
 // ---------------------------------------------------------------------------
-static inline void px8(u8 *fb, int x, int y, u8 col)
+static u16 s_p_frame_inner;
+static u16 s_p_tray_outer;
+static u16 s_p_tray_inner;
+static u16 s_p_tray_sel_outer;
+static u16 s_p_tray_sel_inner;
+static u16 s_p_tray_sel_line;
+static u16 s_p_white;
+static u16 s_p_muted;
+static u16 s_p_shadow;
+static u16 s_p_hint;
+static u16 s_p_button_txt;
+static u16 s_p_button_hint;
+static u16 s_p_ghost_ok;
+static u16 s_p_ghost_bad;
+static u16 s_p_drag_shadow;
+
+static void bot_colors_init(void)
 {
-    if (x >= 0 && x < BOT_W && y >= 0 && y < BOT_H)
-        fb[y * BOT_STRIDE + x] = col;
-}
-
-static void hspan8(u8 *fb, int x0, int x1, int y, u8 col)
-{
-    if (y < 0 || y >= BOT_H)
-        return;
-    if (x0 < 0) x0 = 0;
-    if (x1 > BOT_W) x1 = BOT_W;
-    if (x0 >= x1)
-        return;
-    memset(&fb[y * BOT_STRIDE + x0], col, (size_t)(x1 - x0));
-}
-
-static void fill_rect8(u8 *fb, int x, int y, int w, int h, u8 col)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > BOT_W) w = BOT_W - x;
-    if (y + h > BOT_H) h = BOT_H - y;
-    for (int yy = y; yy < y + h; yy++)
-        hspan8(fb, x, x + w, yy, col);
-}
-
-static void round_rect8(u8 *fb, int x, int y, int w, int h, int r, u8 col)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    if (r > w / 2) r = w / 2;
-    if (r > h / 2) r = h / 2;
-    for (int yy = 0; yy < h; yy++) {
-        int inset = 0;
-        if (yy < r)
-            inset = round_inset(r, yy);
-        else if (yy >= h - r)
-            inset = round_inset(r, h - 1 - yy);
-        hspan8(fb, x + inset, x + w - inset, y + yy, col);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bottom palette indices
-// ---------------------------------------------------------------------------
-enum {
-    SH_TOP = 0, SH_LEFT, SH_RIGHT, SH_BOTTOM, SH_FACE_HI, SH_FACE, SH_COUNT
-};
-
-static u16 s_botPal[256];
-static int s_palCount;
-
-static int s_p_bg[16];
-static int s_p_block[NUM_COLORS][SH_COUNT];
-static int s_p_block_dim[NUM_COLORS][SH_COUNT];
-static int s_p_aim_cell[NUM_COLORS];
-static int s_p_aim_top[NUM_COLORS];
-
-static int s_p_frame_inner;
-static int s_p_heat_frame[8];
-static int s_p_heat_empty[8];
-static int s_p_tray_outer;
-static int s_p_tray_inner;
-static int s_p_tray_sel_outer;
-static int s_p_tray_sel_inner;
-static int s_p_tray_sel_line;
-static int s_p_white;
-static int s_p_muted;
-static int s_p_label;
-static int s_p_shadow;
-static int s_p_yellow;
-static int s_p_gold;
-static int s_p_green;
-static int s_p_red;
-static int s_p_orange;
-static int s_p_cyan;
-static int s_p_purple;
-static int s_p_hint;
-static int s_p_button_txt;
-static int s_p_button_hint;
-static int s_p_ghost_ok;
-static int s_p_ghost_bad;
-static int s_p_drag_shadow;
-static int s_p_gray_dim;
-
-static int pal_add(int r, int g, int b)
-{
-    if (s_palCount >= 256)
-        return 0;
-    int idx = s_palCount++;
-    s_botPal[idx] = rgb15_pal(clamp_i(r, 0, 255), clamp_i(g, 0, 255), clamp_i(b, 0, 255));
-    return idx;
-}
-
-static int pal_add_shaded(int colorIdx, int f)
-{
-    int r, g, b;
-    shade_rgb(colorIdx, f, &r, &g, &b);
-    return pal_add(r, g, b);
-}
-
-static int pal_add_mixed(int r1, int g1, int b1, int r2, int g2, int b2, int t)
-{
-    return pal_add(mix_ch(r1, r2, t), mix_ch(g1, g2, t), mix_ch(b1, b2, t));
-}
-
-static void palette_init(void)
-{
-    s_palCount = 0;
-    memset(s_botPal, 0, sizeof(s_botPal));
-
-    // Background gradient (dark navy, top to bottom).  Index 0 doubles as the
-    // backdrop colour for the sub engine.
-    for (int i = 0; i < 16; i++) {
-        int t = (i * 255) / 15;
-        s_p_bg[i] = pal_add(mix_ch(11, 18, t), mix_ch(15, 25, t), mix_ch(40, 64, t));
-    }
-
-    // Solid block shades + dimmed variants for pieces that fit nowhere.
-    const int shadeVals[SH_COUNT] = { 42, 16, -28, -42, 14, 0 };
-    for (int c = 0; c < NUM_COLORS; c++) {
-        for (int s = 0; s < SH_COUNT; s++) {
-            int r, g, b;
-            shade_rgb(c, shadeVals[s], &r, &g, &b);
-            s_p_block[c][s] = pal_add(r, g, b);
-            // 32% piece over the dark tray interior (16,22,56)
-            s_p_block_dim[c][s] = pal_add_mixed(16, 22, 56, r, g, b, 82);
-        }
-        s_p_aim_cell[c] = pal_add_shaded(c, -22);
-        s_p_aim_top[c] = pal_add_shaded(c, 18);
-    }
-
-    for (int i = 0; i < 8; i++) {
-        int t = (i * 255) / 7;
-        s_p_heat_frame[i] = pal_add(mix_ch(26, 176, t), mix_ch(35, 40, t), mix_ch(86, 52, t));
-        s_p_heat_empty[i] = pal_add(mix_ch(19, 45, t), mix_ch(26, 21, t), mix_ch(60, 40, t));
-    }
-
-    s_p_frame_inner    = pal_add(9, 12, 34);
-    s_p_tray_outer     = pal_add(22, 30, 76);
-    s_p_tray_inner     = pal_add(16, 22, 56);
-    s_p_tray_sel_outer = pal_add(46, 62, 140);
-    s_p_tray_sel_inner = pal_add(34, 46, 112);
-    s_p_tray_sel_line  = pal_add(210, 220, 250);
-    s_p_white          = pal_add(255, 255, 255);
-    s_p_muted          = pal_add(140, 156, 220);
-    s_p_label          = pal_add(150, 166, 232);
-    s_p_shadow         = pal_add(8, 10, 30);
-    s_p_yellow         = pal_add(250, 214, 92);
-    s_p_gold           = pal_add(255, 236, 160);
-    s_p_green          = pal_add(120, 232, 140);
-    s_p_red            = pal_add(255, 120, 120);
-    s_p_orange         = pal_add(255, 180, 60);
-    s_p_cyan           = pal_add(80, 210, 240);
-    s_p_purple         = pal_add(190, 140, 250);
-    s_p_hint           = pal_add(120, 134, 200);
-    s_p_button_txt     = pal_add(240, 244, 255);
-    s_p_button_hint    = pal_add(150, 166, 232);
-    s_p_ghost_ok       = pal_add_mixed(24, 31, 70, 255, 255, 255, 97);
-    s_p_ghost_bad      = pal_add_mixed(24, 31, 70, 244, 74, 74, 97);
-    s_p_drag_shadow    = pal_add(6, 9, 26);
-    s_p_gray_dim       = pal_add(74, 82, 122);
+    s_p_frame_inner    = rgb555(9, 12, 34);
+    s_p_tray_outer     = rgb555(22, 30, 76);
+    s_p_tray_inner     = rgb555(16, 22, 56);
+    s_p_tray_sel_outer = rgb555(46, 62, 140);
+    s_p_tray_sel_inner = rgb555(34, 46, 112);
+    s_p_tray_sel_line  = rgb555(210, 220, 250);
+    s_p_white          = rgb555(255, 255, 255);
+    s_p_muted          = rgb555(140, 156, 220);
+    s_p_shadow         = rgb555(8, 10, 30);
+    s_p_hint           = rgb555(120, 134, 200);
+    s_p_button_txt     = rgb555(240, 244, 255);
+    s_p_button_hint    = rgb555(150, 166, 232);
+    s_p_ghost_ok       = rgb555(255, 255, 255);
+    s_p_ghost_bad      = rgb555(244, 74, 74);
+    s_p_drag_shadow    = rgb555(6, 9, 26);
 }
 
 // ---------------------------------------------------------------------------
@@ -494,54 +361,18 @@ static void text_top_shadow(u16 *fb, const char *s, int x, int y, int fid,
     text_top(fb, s, x, y, fid, col, align);
 }
 
-// Bottom screen: 8bpp palette.  Dithering small glyphs looked broken, so the
-// coverage mask is reduced to clean, solid stems with a fixed threshold.  The
-// proportional DejaVu shapes stay smooth and crisp, and the text reads well on
-// every background colour.
-static void text_bot(u8 *fb, const char *s, int x, int y, int fid, u8 color, int align)
+// Bottom screen (16bpp): same anti-aliased glyph coverage blending
+// as the top screen, so text is smooth instead of thresholded.
+static void text_bot(u16 *fb, const char *s, int x, int y, int fid,
+                     u16 color, int align)
 {
-    if (fid < 0 || fid > BB_FONT_LARGE)
-        return;
-    const BbFont *f = &bb_fonts[fid];
-    if (align == 1)
-        x -= bb_text_width(fid, s) / 2;
-    else if (align == 2)
-        x -= bb_text_width(fid, s);
-
-    const int cutoff = (fid == BB_FONT_SMALL) ? 92 : 112;
-    int pen = x;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        int c = *p;
-        if (c < BB_FONT_FIRST || c > BB_FONT_LAST)
-            c = '?';
-        const BbGlyph *g = &f->glyphs[c - BB_FONT_FIRST];
-        if (g->w && g->h) {
-            const uint8_t *src = f->pixels + g->offset;
-            int gx = pen + g->left;
-            int gy = y + g->top;
-            for (int row = 0; row < g->h; row++) {
-                int yy = gy + row;
-                if (yy < 0 || yy >= BOT_H)
-                    continue;
-                const uint8_t *srow = src + row * g->w;
-                for (int colm = 0; colm < g->w; colm++) {
-                    if (srow[colm] >= cutoff) {
-                        int xx = gx + colm;
-                        if (xx >= 0 && xx < BOT_W)
-                            px8(fb, xx, yy, color);
-                    }
-                }
-            }
-        }
-        pen += g->advance;
-    }
+    text_top_a(fb, s, x, y, fid, color, align, 32);
 }
 
-static void text_bot_shadow(u8 *fb, const char *s, int x, int y, int fid,
-                            u8 col, u8 shadow, int align)
+static void text_bot_shadow(u16 *fb, const char *s, int x, int y, int fid,
+                            u16 col, u16 shadow, int align)
 {
-    text_bot(fb, s, x + 1, y + 1, fid, shadow, align);
-    text_bot(fb, s, x, y, fid, col, align);
+    text_top_shadow(fb, s, x, y, fid, col, shadow, align);
 }
 
 // Pick the largest font from a small candidate list that fits maxW.
@@ -856,67 +687,15 @@ static void draw_shape16(u16 *fb, const Shape *sh, int px, int py, int cell,
     }
 }
 
-static void draw_block8(u8 *fb, int x, int y, int size, int col,
-                        bool dim, bool shadow)
-{
-    if (size <= 0)
-        return;
-    int s = size;
-    int margin = (s >= 8) ? 1 : 0;
-    int x0 = x + margin;
-    int y0 = y + margin;
-    s -= margin * 2;
-    if (s < 2)
-        return;
-
-    int b = s / 5;
-    if (b < 1) b = 1;
-    if (b > 3) b = 3;
-
-    const int *pal = dim ? s_p_block_dim[col] : s_p_block[col];
-
-    if (shadow) {
-        fill_rect8(fb, x0 + 2, y0 + 2, s, s, (u8)s_p_drag_shadow);
-    }
-
-    for (int row = 0; row < s; row++) {
-        int yy = y0 + row;
-        if (row < b) {
-            hspan8(fb, x0, x0 + s, yy, (u8)pal[SH_TOP]);
-        } else if (row >= s - b) {
-            hspan8(fb, x0, x0 + s, yy, (u8)pal[SH_BOTTOM]);
-        } else {
-            int faceRows = s - 2 * b;
-            int k = row - b;
-            int denom = (faceRows > 1) ? (faceRows - 1) : 1;
-            // Two fixed face shades (hi and base) give a simple glossy look
-            // without adding a full gradient ramp to the 8bpp palette.
-            u8 face = (u8)((k * 2 < denom) ? pal[SH_FACE_HI] : pal[SH_FACE]);
-            hspan8(fb, x0, x0 + s, yy, face);
-            hspan8(fb, x0, x0 + b, yy, (u8)pal[SH_LEFT]);
-            hspan8(fb, x0 + s - b, x0 + s, yy, (u8)pal[SH_RIGHT]);
-        }
-    }
-}
-
-static void draw_shape8(u8 *fb, const Shape *sh, int px, int py, int cell,
-                        bool dim, bool shadow)
-{
-    for (int i = 0; i < sh->n; i++) {
-        draw_block8(fb, px + sh->cx[i] * cell, py + sh->cy[i] * cell,
-                    cell, sh->color, dim, shadow);
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Button drawing (bottom screen, palette indices)
+// Button drawing (bottom screen, 16bpp; uses the shared 16bpp primitives)
 // ---------------------------------------------------------------------------
-static void draw_button8(u8 *fb, int x, int y, int w, int h, const char *label,
-                         const char *hint, bool hot)
+static void draw_button16(u16 *fb, int x, int y, int w, int h, const char *label,
+                          const char *hint, bool hot)
 {
-    round_rect8(fb, x, y, w, h, 7, (u8)s_p_tray_outer);
-    round_rect8(fb, x + 2, y + 2, w - 4, h - 4, 6,
-                (u8)(hot ? s_p_tray_sel_outer : s_p_tray_inner));
+    round_rect16(fb, x, y, w, h, 7, s_p_tray_outer, 32);
+    round_rect16(fb, x + 2, y + 2, w - 4, h - 4, 6,
+                 hot ? s_p_tray_sel_outer : s_p_tray_inner, 32);
     // Centre the label in the space left of the hint so wide labels never
     // collide with multi-letter hints.
     int label_l = x + 6;
@@ -928,10 +707,10 @@ static void draw_button8(u8 *fb, int x, int y, int w, int h, const char *label,
     int tx = (label_l + label_r) / 2;
     int ty = bb_center_y(BB_FONT_BODY, y, h);
     text_bot_shadow(fb, label, tx, ty, BB_FONT_BODY,
-                    (u8)s_p_button_txt, (u8)s_p_shadow, 1);
+                    s_p_button_txt, s_p_shadow, 1);
     if (hint)
         text_bot(fb, hint, x + w - 9, bb_center_y(BB_FONT_SMALL, y, h),
-                 BB_FONT_SMALL, (u8)s_p_button_hint, 2);
+                 BB_FONT_SMALL, s_p_button_hint, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -968,11 +747,13 @@ static void top_template_init(void)
 
 static void bot_template_init(void)
 {
+    // Smooth 16bpp vertical gradient (same dark navy endpoints as the old
+    // 16-band 8bpp background, now without banding).
     for (int y = 0; y < BOT_H; y++) {
-        int band = (y * 15 + (BOT_H - 1) / 2) / (BOT_H - 1);
-        if (band < 0) band = 0;
-        if (band > 15) band = 15;
-        hspan8(s_botTemplate, 0, BOT_W, y, (u8)s_p_bg[band]);
+        int t = (y * 255) / (BOT_H - 1);
+        u16 c = rgb555(mix_ch(11, 18, t), mix_ch(15, 25, t),
+                       mix_ch(40, 64, t));
+        hspan16(s_botTemplate, 0, BOT_W, y, c, 32);
     }
 }
 
@@ -1302,7 +1083,7 @@ static void top_draw_overlays(App *a, u16 *fb)
             cx += bb_char_advance(BB_FONT_LARGE, logo[i]);
         }
 
-        text_top(fb, "FOR NINTENDO DS", pcx, 72, BB_FONT_SMALL,
+        text_top(fb, "Nintendo DS Edition", pcx, 72, BB_FONT_SMALL,
                  rgb555(160, 176, 240), 1);
 
         snprintf(tb, sizeof(tb), "BEST %lu", (unsigned long)a->g.best);
@@ -1461,48 +1242,55 @@ static void draw_top(App *a, u16 *fb)
 // ---------------------------------------------------------------------------
 // Bottom-screen frame rendering
 // ---------------------------------------------------------------------------
-static void bot_draw_play(App *a, u8 *fb)
+static void bot_draw_play(App *a, u16 *fb)
 {
     // Aim-grid mirror: heats up with the same danger signal as the top board.
+    // Colours are computed directly in 16bpp (no 8-level palette steps), so
+    // the danger glow pulses as smoothly as the top border.
     fx_t dg = a->danger;
     fx_t pulse = FX(0.55f) + fx_mul(FX(0.45f), sin_clock(a->time, FX(0.875f), 0));
     fx_t heat = fx_mul(dg, pulse);
-    int hi = clamp_i(fx_to_int(heat * 7), 0, 7);
-    int dgi = clamp_i(fx_to_int(dg * 7), 0, 7);
+    int hi = clamp_i(fx_to_int(heat * 255), 0, 255);
+    int dgi = clamp_i(fx_to_int(dg * 255), 0, 255);
 
-    round_rect8(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10, AIM_SZ + 10, 6,
-                (u8)s_p_heat_frame[hi]);
-    round_rect8(fb, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4, AIM_SZ + 4, 4,
-                (u8)s_p_frame_inner);
+    u16 heatFrame = rgb555(mix_ch(26, 176, hi), mix_ch(35, 40, hi),
+                           mix_ch(86, 52, hi));
+    round_rect16(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10, AIM_SZ + 10, 6,
+                 heatFrame, 32);
+    round_rect16(fb, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4, AIM_SZ + 4, 4,
+                 s_p_frame_inner, 32);
 
-    u8 emptyAim = (u8)s_p_heat_empty[dgi];
+    u16 emptyAim = rgb555(mix_ch(19, 45, dgi), mix_ch(26, 21, dgi),
+                          mix_ch(60, 40, dgi));
     for (int y = 0; y < BOARD_H; y++) {
         for (int x = 0; x < BOARD_W; x++) {
             int cx = AIM_X + x * AIM_CELL;
             int cy = AIM_Y + y * AIM_CELL;
             int c = a->g.board[y][x];
             if (c < 0) {
-                fill_rect8(fb, cx + 1, cy + 1, AIM_CELL - 2, AIM_CELL - 2, emptyAim);
+                fill_rect16(fb, cx + 1, cy + 1, AIM_CELL - 2, AIM_CELL - 2,
+                            emptyAim, 32);
             } else {
-                fill_rect8(fb, cx + 1, cy + 1, AIM_CELL - 2, AIM_CELL - 2,
-                           (u8)s_p_aim_cell[c]);
-                fill_rect8(fb, cx + 1, cy + 1, AIM_CELL - 2, 2,
-                           (u8)s_p_aim_top[c]);
+                // Same smooth shaded block as the top board (gradient face,
+                // bevel bands and alpha blending are now possible here).
+                draw_block16(fb, cx, cy, AIM_CELL, c, 255, FX_ONE);
             }
         }
     }
 
-    // Ghost on the mirror.
+    // Ghost on the mirror: alpha-blended in 16bpp.
     if (a->ghost.show && a->ghost.inBounds) {
         const Shape *sh = &g_shapes[a->ghost.shapeIdx];
-        u8 gcol = (u8)(a->ghost.valid ? s_p_ghost_ok : s_p_ghost_bad);
+        u16 gcol = a->ghost.valid ? s_p_ghost_ok : s_p_ghost_bad;
+        int ga = alpha255_to_32(97);
         for (int i = 0; i < sh->n; i++) {
             int gx = a->ghost.gx + sh->cx[i];
             int gy = a->ghost.gy + sh->cy[i];
             if (gx < 0 || gx >= BOARD_W || gy < 0 || gy >= BOARD_H)
                 continue;
-            fill_rect8(fb, AIM_X + gx * AIM_CELL + 1, AIM_Y + gy * AIM_CELL + 1,
-                       AIM_CELL - 2, AIM_CELL - 2, gcol);
+            fill_rect16(fb, AIM_X + gx * AIM_CELL + 1,
+                        AIM_Y + gy * AIM_CELL + 1, AIM_CELL - 2, AIM_CELL - 2,
+                        gcol, ga);
         }
     }
 
@@ -1511,15 +1299,15 @@ static void bot_draw_play(App *a, u8 *fb)
         int ox, oy;
         slot_center(i, &ox, &oy);
         bool sel = a->cur.active && a->cur.slot == i;
-        round_rect8(fb, ox - SLOT_W / 2 + 4, TRAY_Y, SLOT_W - 8,
-                    BOT_H - TRAY_Y - 4, 7,
-                    (u8)(sel ? s_p_tray_sel_outer : s_p_tray_outer));
-        round_rect8(fb, ox - SLOT_W / 2 + 6, TRAY_Y + 2, SLOT_W - 12,
-                    BOT_H - TRAY_Y - 8, 6,
-                    (u8)(sel ? s_p_tray_sel_inner : s_p_tray_inner));
+        round_rect16(fb, ox - SLOT_W / 2 + 4, TRAY_Y, SLOT_W - 8,
+                     BOT_H - TRAY_Y - 4, 7,
+                     sel ? s_p_tray_sel_outer : s_p_tray_outer, 32);
+        round_rect16(fb, ox - SLOT_W / 2 + 6, TRAY_Y + 2, SLOT_W - 12,
+                     BOT_H - TRAY_Y - 8, 6,
+                     sel ? s_p_tray_sel_inner : s_p_tray_inner, 32);
         if (sel) {
-            fill_rect8(fb, ox - SLOT_W / 2 + 10, TRAY_Y + 3, SLOT_W - 20, 2,
-                       (u8)s_p_tray_sel_line);
+            fill_rect16(fb, ox - SLOT_W / 2 + 10, TRAY_Y + 3, SLOT_W - 20, 2,
+                        s_p_tray_sel_line, 32);
         }
 
         int si = a->g.slots[i];
@@ -1536,7 +1324,8 @@ static void bot_draw_play(App *a, u8 *fb)
             cell = 2;
         int px = ox - (sh->w * cell) / 2;
         int py = oy - (sh->h * cell) / 2;
-        draw_shape8(fb, sh, px, py, cell, !a->slotFits[i], false);
+        int alpha = a->slotFits[i] ? 255 : 82;   // dim unfittable pieces
+        draw_shape16(fb, sh, px, py, cell, alpha, FX_ONE);
     }
 
     // Piece flying back to its tray slot after an invalid drop.
@@ -1551,8 +1340,8 @@ static void bot_draw_play(App *a, u8 *fb)
             int cy = fx_lerp(FX_INT(a->ret.fromY), FX_INT(oy), k) >> 16;
             int cell = (int)(((int64_t)(TRAY_CELL - AIM_CELL) * k) >> 16) + AIM_CELL;
             if (cell < 2) cell = 2;
-            draw_shape8(fb, sh, cx - (sh->w * cell) / 2,
-                        cy - (sh->h * cell) / 2, cell, false, false);
+            draw_shape16(fb, sh, cx - (sh->w * cell) / 2,
+                         cy - (sh->h * cell) / 2, cell, 255, FX_ONE);
         }
     }
 
@@ -1567,15 +1356,17 @@ static void bot_draw_play(App *a, u8 *fb)
             int cx = (a->drag.sx >> 16) - (sh->w * cell) / 2;
             int lift = fx_mul(FX_INT(DRAG_LIFT), k) >> 16;
             int cy = (a->drag.sy >> 16) - lift - (sh->h * cell) / 2;
+            int sha = alpha255_to_32(120);
             for (int i = 0; i < sh->n; i++)
-                fill_rect8(fb, cx + sh->cx[i] * cell + 3, cy + sh->cy[i] * cell + 4,
-                           cell - 2, cell - 2, (u8)s_p_drag_shadow);
-            draw_shape8(fb, sh, cx, cy, cell, false, false);
+                fill_rect16(fb, cx + sh->cx[i] * cell + 3,
+                            cy + sh->cy[i] * cell + 4, cell - 2, cell - 2,
+                            s_p_drag_shadow, sha);
+            draw_shape16(fb, sh, cx, cy, cell, 255, FX_ONE);
         }
     }
 }
 
-static void draw_bottom(App *a, u8 *fb)
+static void draw_bottom(App *a, u16 *fb)
 {
     memcpy(fb, s_botTemplate, sizeof(s_botTemplate));
 
@@ -1583,35 +1374,33 @@ static void draw_bottom(App *a, u8 *fb)
         // Launch screen: only a centred "TOUCH TO PLAY" prompt.
         fx_t blink = FX(0.6f) + fx_mul(FX(0.4f), sin_clock(a->time, FX(0.509f), 0));
         int ba = 120 + fx_to_int(blink * 135);
-        // The palette is fixed, so fade by choosing between the three closest
-        // text entries rather than alpha blending.
-        u8 col = (u8)((ba > 205) ? s_p_white :
-                      (ba > 160 ? s_p_button_txt : s_p_button_hint));
+        u16 col = (ba > 205) ? s_p_white :
+                  (ba > 160 ? s_p_button_txt : s_p_button_hint);
         int ty = bb_center_y(BB_FONT_MEDIUM, 0, BOT_H);
         text_bot_shadow(fb, "TOUCH TO PLAY", BOT_W / 2, ty,
-                        BB_FONT_MEDIUM, col, (u8)s_p_shadow, 1);
+                        BB_FONT_MEDIUM, col, s_p_shadow, 1);
         return;
     }
 
     if (a->state == ST_PAUSE) {
-        text_bot(fb, "PAUSED", BOT_W / 2, 4, BB_FONT_SMALL, (u8)s_p_muted, 1);
-        draw_button8(fb, BTN_X, BTN_PAUSE_Y(0), BTN_W, BTN_H, "RESUME", "A", false);
-        draw_button8(fb, BTN_X, BTN_PAUSE_Y(1), BTN_W, BTN_H, "RESTART", "X", false);
-        draw_button8(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
+        text_bot(fb, "PAUSED", BOT_W / 2, 4, BB_FONT_SMALL, s_p_muted, 1);
+        draw_button16(fb, BTN_X, BTN_PAUSE_Y(0), BTN_W, BTN_H, "RESUME", "A", false);
+        draw_button16(fb, BTN_X, BTN_PAUSE_Y(1), BTN_W, BTN_H, "RESTART", "X", false);
+        draw_button16(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
         text_bot(fb, "START: RESUME", BOT_W / 2, 168,
-                 BB_FONT_SMALL, (u8)s_p_hint, 1);
+                 BB_FONT_SMALL, s_p_hint, 1);
         return;
     }
 
     if (a->state == ST_OVER) {
         if (a->overT > FX(1.4f)) {
-            draw_button8(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
-                         "PLAY AGAIN", "A", true);
+            draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
+                          "PLAY AGAIN", "A", true);
             text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,
-                     BB_FONT_SMALL, (u8)s_p_hint, 1);
+                     BB_FONT_SMALL, s_p_hint, 1);
         } else {
             text_bot(fb, "NONE OF YOUR PIECES FIT", BOT_W / 2, 86,
-                     BB_FONT_SMALL, (u8)s_p_muted, 1);
+                     BB_FONT_SMALL, s_p_muted, 1);
         }
         return;
     }
@@ -1625,7 +1414,7 @@ static void draw_bottom(App *a, u8 *fb)
 void render_init(void)
 {
     sine_init();
-    palette_init();
+    bot_colors_init();
     top_template_init();
     bot_template_init();
 
@@ -1641,26 +1430,23 @@ void render_init(void)
     vramSetBankC(VRAM_C_SUB_BG_0x06200000);
 
     s_topBg = bgInitHidden(2, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
-    s_botBg = bgInitHiddenSub(2, BgType_Bmp8, BgSize_B8_256x256, 0, 0);
+    s_botBg = bgInitHiddenSub(2, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
 
-    // Both halves of each double buffer are prefilled, so no uninitialised
-    // VRAM is ever scanned out.
+    // Top: both 16bpp double-buffer halves are prefilled.  Bottom: one 16bpp
+    // buffer in VRAM C; its RAM canvas is prefilled and copied at boot.
     s_topBuf[0] = (u16 *)0x06000000;
     s_topBuf[1] = (u16 *)0x06020000;
-    s_botBuf[0] = (u8 *)0x06200000;
-    s_botBuf[1] = (u8 *)0x06210000;
+    s_botVram = (u16 *)0x06200000;
 
-    memcpy(BG_PALETTE_SUB, s_botPal, sizeof(s_botPal));
     setBackdropColor(rgb555(16, 22, 58));
-    setBackdropColorSub(s_botPal[s_p_bg[0]]);
+    setBackdropColorSub(rgb15_pal(11, 15, 40));
 
     memcpy(s_topBuf[0], s_topTemplate, sizeof(s_topTemplate));
     memcpy(s_topBuf[1], s_topTemplate, sizeof(s_topTemplate));
-    memcpy(s_botBuf[0], s_botTemplate, sizeof(s_botTemplate));
-    memcpy(s_botBuf[1], s_botTemplate, sizeof(s_botTemplate));
+    memcpy(s_botCanvas, s_botTemplate, sizeof(s_botTemplate));
+    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
 
     s_topFront = 0;
-    s_botFront = 0;
     bgSetMapBase(s_topBg, 0);
     bgSetMapBase(s_botBg, 0);
     bgShow(s_topBg);
@@ -1672,15 +1458,20 @@ void render_exit(void)
     // Nothing owned by the renderer is heap allocated.  Leave the screens in
     // a clean, dark state for the loader.
     fill_rect16(s_topBuf[s_topFront], 0, 0, TOP_W, TOP_H, rgb555(0, 0, 0), 32);
-    fill_rect8(s_botBuf[s_botFront], 0, 0, BOT_W, BOT_H, 0);
+    memset(s_botCanvas, 0, sizeof(s_botCanvas));
+    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
 }
 
 void render_present(void)
 {
+    // Top screen: flip to the hidden 16bpp buffer.
     s_topFront ^= 1;
-    s_botFront ^= 1;
     bgSetMapBase(s_topBg, (unsigned int)(s_topFront ? 8 : 0));
-    bgSetMapBase(s_botBg, (unsigned int)(s_botFront ? 4 : 0));
+
+    // Bottom screen (single-buffered 16bpp): copy the finished RAM
+    // canvas into VRAM C during VBlank.  This is the only time VRAM C is
+    // written while the sub engine is displaying.
+    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
 }
 
 void render_frame(App *a)
@@ -1697,12 +1488,10 @@ void render_frame(App *a)
                                          s_prevRows, s_prevCols);
 
     u16 *topBack = s_topBuf[1 - s_topFront];
-    u8 *botBack = s_botBuf[1 - s_botFront];
 
     draw_top(a, topBack);
 
-    // Paletted drawing happens in cached main RAM (see s_botCanvas), then the
-    // finished 48KB image is copied to hidden VRAM with aligned word stores.
+    // 16bpp bottom drawing happens in the cached main-RAM canvas; it is
+    // copied to VRAM C by render_present() at the next VBlank.
     draw_bottom(a, s_botCanvas);
-    memcpy(botBack, s_botCanvas, sizeof(s_botCanvas));
 }
