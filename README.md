@@ -243,9 +243,14 @@ BlockBlast-DS/
 └── LICENSE
 ```
 
+## Contributors
+
+- **MapDex** — project author: game design, code, renderer, audio, tools and UI
+- **DeepSeek** — AI coding assistant: rendering/performance optimization, testing support, documentation and release tooling
+
 ## Author and license
 
-**Block Blast DS** by **MapDex**, based on
+**Block Blast DS** by **MapDex**, with contributions from **DeepSeek**, based on
 **[Block Blast 3DS](https://github.com/TheFilipcom4607/BlockBlast-3DS)** by
 **TheFilip**.  Game rules, scoring, piece set and sound design originate from
 the original project; Nintendo DS code, renderer, audio tools and UI are by
