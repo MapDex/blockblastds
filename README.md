@@ -209,21 +209,6 @@ BlockBlast-DS/
 └── LICENSE
 ```
 
-## Known limitations
-
-- No physical DS hardware was available in the build environment; the ROM was
-  designed against the official BlocksDS documentation and tested extensively
-  in DeSmuME.  Hardware-only caveats (SD write latency, real 8bpp VRAM rules,
-  lid/sleep handling) were accounted for in the implementation, as documented
-  in `DOCUMENTATION_NOTES.md`.
-- The bottom screen is 8bpp because the sub 2D engine has only one 128 KB VRAM
-  slot for background bitmaps.  Its UI text therefore uses solid thresholded
-  stems from the font atlas within a 256-colour palette; the top screen uses
-  full 16bpp alpha blending.
-- Sound effects are played via Maxmod on the ARM7 using the default
-  `arm7_maxmod.elf` core.  If the soundbank or individual assets are missing,
-  the game runs silently instead of failing.
-
 ## Author and license
 
 **Block Blast DS** by **MapDex**, based on
