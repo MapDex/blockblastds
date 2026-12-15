@@ -14,8 +14,7 @@ DLDI flashcards.
 > It still runs in DS mode at 67 MHz, but DSi mode gives the smoothest 60 FPS
 > experience.
 
-![Title screen](docs/title.png)
-![Gameplay](docs/gameplay.png)
+![Block Blast DS gameplay with a crowded board](docs/screenshot.png)
 
 ## Features
 
