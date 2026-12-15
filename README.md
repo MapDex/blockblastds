@@ -20,9 +20,9 @@ DLDI flashcards.
   forgiving snap placement.
 - **Top screen (256×192)**: clean 16bpp direct-colour board with no header
   clutter, score ticker, best score, combo counter, particle bursts, score
-  popups, praise banners, danger glow, screen shake, and a desaturating
-  game-over wave behind a blurred, darkened backdrop so the GAME OVER panel is
-  easy to read.
+  popups, praise banners, danger glow and screen shake.  On game over, both
+  screens smoothly dissolve into an animated blurred, darkened backdrop so the
+  GAME OVER panel is easy to read.
 - **Bottom touchscreen (256×192, 16bpp)**: direct-colour single buffer with
   smooth alpha-blended text, gradients and shaded blocks, matching the top
   screen's look.  On the launch screen only a centred `TOUCH TO PLAY`
@@ -31,9 +31,15 @@ DLDI flashcards.
   tray, stylus dragging with a floating piece and invalid-drop return
   animation, and touch buttons for pause and game-over menus.
 - **Dual controls**: full stylus control or full button control.
-- **60 FPS in both modes**: the game loop presents one frame per VBlank on
-  DS and DSi.  DSi mode requests the 134 MHz ARM9 clock for extra rendering
-  headroom; DS mode runs at the standard 67 MHz.
+- **60 FPS on real hardware**: static backgrounds, empty board/aim-grid cells,
+  tray slots and decor are baked into templates, and gameplay only redraws and
+  restores dirty regions instead of copying full 96 KB templates every frame.
+  DSi mode requests the 134 MHz ARM9 clock for extra headroom; DS mode runs at
+  the standard 67 MHz.
+- **Animated game-over blur**: the final gameplay frame of both screens is
+  blurred with a two-pass box blur, darkened, and dissolved in over ~0.75 s
+  using a 64-level Bayer pattern; only the newly revealed pixels are copied
+  per frame, so the transition stays fast on hardware.
 - **Smooth presentation**: Q16.16 fixed-point animation (no FPU-heavy code),
   procedurally shaded blocks, and a proportional DejaVu Sans Bold UI font baked
   into the ROM.  Both screens render at 16bpp with true alpha blending and

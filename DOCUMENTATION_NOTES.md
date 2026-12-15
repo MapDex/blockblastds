@@ -83,15 +83,33 @@ Key VRAM facts from the Backgrounds tutorial:
 - VRAM A/B mapped with `VRAM_A_MAIN_BG_0x06000000` and
   `VRAM_B_MAIN_BG_0x06020000`.
 - `bgSetMapBase(bg, 0 or 8)` is toggled in `render_present()` immediately after
-  `swiWaitForVBlank()`.  All drawing is done into the hidden buffer during the
-  active display period.
+  `swiWaitForVBlank()`.
+- All top-screen drawing happens in a cached 96 KB main-RAM canvas
+  (`s_topCanvas`), not directly in uncached VRAM.  At the end of `draw_top()`
+  the canvas is cache-flushed and an asynchronous DMA transfer (channel 1)
+  copies it into the hidden VRAM back buffer while the CPU draws the bottom
+  screen.  `render_present()` waits for that DMA before flipping the buffer.
 - Pixel format is BGR555 with bit 15 set for opaque pixels.  Alpha blending is
   performed by the CPU on 5-bit channels (`blend555()`), keeping the renderer
   self-contained.
-- The static gradient and right-hand panel cards/labels are pre-rendered once
-  into a 96 KB RAM template and copied per frame with the optimised `memcpy()`
-  (the DMA tutorial notes that DMA has cache-flush costs and is not always
-  faster than libnds' `memcpy()`).
+- The static gradient, right-hand panel cards/labels, background decor and the
+  normal zero-danger board frame/empty cells are pre-rendered once into a
+  96 KB RAM template.  The canvas starts as a copy of that template, and during
+  normal play only the regions that were dynamic last frame (previous
+  occupied/ghost/clearing cells, floating ghost rect, HUD value boxes and FPS
+  readout) are restored from the template before drawing the new frame.
+  Full-template copies are kept for title/pause/game-over transitions, danger
+  heat, screen shake, line-clear/particle effects and the first play frame.
+  This removes the 13 ms/frame full-screen copy that dominated real-hardware
+  frame time.
+- The bottom screen uses the same incremental scheme: previous aim-grid
+  dynamic cells, previous tray-piece/return/drag rectangles and a changed
+  selected slot are restored from `s_botTemplate`, then only occupied aim
+  cells, ghost, tray pieces and drag piece are redrawn.  Full-template copies
+  remain for title/pause/game-over, danger heat and the first play frame.
+- Translucent ghost previews are pre-blended once against the empty-cell
+  background and drawn with opaque 32-bit spans (`draw_block16_faded`), so
+  dragging does not alpha-blend thousands of pixels per frame.
 - The gameplay screen has three right-hand cards only: **SCORE**, **BEST** and
   **COMBO**.  There is no header strip or corner label over the board; the
   board itself starts 24 px from the top and is vertically centred with its
@@ -110,9 +128,15 @@ Key VRAM facts from the Backgrounds tutorial:
   flip on this screen.
 - The frame is drawn into a 96 KB 16bpp **main-RAM canvas** (`s_botCanvas`,
   256×192) using the same 16bpp primitives, alpha blending and anti-aliased
-  text as the top screen.  `render_present()` copies the finished canvas into
-  VRAM C with one aligned `memcpy()` immediately after `swiWaitForVBlank()`.
-- **Timing note:** the VBlank copy of ~96 KB is timing-tight.  If it ever
+  text as the top screen.  The canvas is cache-flushed at the end of
+  `render_frame()`; `render_present()` then starts a blocking DMA transfer on
+  channel 3 into VRAM C immediately after `swiWaitForVBlank()`.
+- The bottom template bakes the unselected tray slots and the normal
+  zero-danger aim-grid frame/empty cells.  Normal play only draws occupied aim
+  cells, the pre-blended opaque ghost/shadow and tray pieces; selected slots
+  or danger heat redraw their respective overlays.  This removes most of the
+  64-cell grid fills from the per-frame path.
+- **Timing note:** the VBlank DMA of ~96 KB is still timing-tight.  If it ever
   overran VBlank on real hardware the sub engine could display a torn frame;
   this is the trade-off for getting 16bpp colour on the bottom screen.
 
@@ -133,25 +157,37 @@ Key VRAM facts from the Backgrounds tutorial:
   `setCpuClock(true)` to run the ARM9 at 134 MHz for extra rendering headroom.
   On DS hardware, or when a DSi boots the ROM in DS compatibility mode, the
   ARM9 stays at 67 MHz.  Every animation uses the fixed `1/60 s` frame
-  duration (`FRAME_DT`).
+  duration (`FRAME_DT`).  The loop is VBlank-synchronized rather than
+  unlocked: if a frame exceeds 16.7 ms it misses one VBlank and drops to
+  30 fps.  Dirty-region updates and baked templates keep real-hardware play
+  frames around a few milliseconds, comfortably inside the 16.7 ms budget.
 - Main loop structure:
   `swiWaitForVBlank() → render_present() → input_poll() → state update →
-  animation timers → render_frame()` (draws hidden buffers).  This yields one
-  frame per VBlank with one frame of latency and guarantees buffer flips occur
-  only during VBlank.
+  animation timers → render_frame()`.  `render_frame()` draws the top into
+  cached RAM and starts async DMA to the hidden top buffer, then draws and
+  flushes the bottom RAM canvas.  `render_present()` waits for the top DMA,
+  flips the top buffer, and DMAs the bottom canvas into VRAM C during VBlank.
+  Buffer flips occur only during VBlank.
 - Danger glow: the top-screen board frame blends toward red with the pulsed
   heat value, and three hollow halo rings around the board use a Q16→alpha
   calculation (`heat * FX(44/i) >> 32`) so their opacity follows the same
   pulse.  The bottom screen mirrors the effect with continuous 16bpp colour
   mixes for the frame and empty cells, so it also pulses smoothly.
-- Game-over blur: once the game-over veil starts (`overT > 0.9 s`) the top
-  frame (board, HUD and backdrop) is captured once and blurred in place, then
-  reused for every frame of the game-over panel.  The blur is a two-pass
-  separable 9×9 box blur (radius 4, 5-bit channels, O(pixels) sliding window)
-  using two 96 KB static main-RAM buffers; it costs nothing during normal play
-  and only one 96 KB copy per frame while the game-over text is visible.  The
-  cached snapshot is invalidated as soon as the game leaves the game-over
-  state.
+- Animated game-over blur (both screens): on the first `ST_OVER` frame the
+  final gameplay frame of each screen is rendered into its canvas, then
+  blurred with a two-pass separable 9×9 box blur (radius 4, 5-bit channels,
+  O(pixels) sliding window) and darkened toward navy.  The blurred+darkened
+  targets live in two 96 KB buffers (`s_overTopTgt`, `s_overBotTgt`) with one
+  shared 96 KB scratch buffer (`s_overBlurTmp`).  Over `OVER_FADE_TIME`
+  (0.75 s) the canvases dissolve from sharp to target using a 64-level 8×8
+  Bayer pattern (`over_reveal_level()`): each frame reveals only the newly
+  crossed levels (768 pixels per level per screen), so the animation costs
+  about one screen copy spread over ~45 frames instead of full-screen blends.
+  After the dissolve, top game-over text boxes (and the pulsing `NEW BEST!`
+  line) are restored from the top target before redrawing; bottom UI stages
+  (hint line, then PLAY AGAIN button) are drawn once.  Game-over rendering
+  does not touch the normal-play dirty-region state, which is reset so the
+  next run starts from a full template refresh.
 
 ### Text rendering
 
@@ -269,9 +305,9 @@ normal builds do not require Python or Pillow.
 - Build outputs are `BlockBlastDS.nds` (plus `build/BlockBlastDS.elf`, `.map`,
   and the generated soundbank).  The ROM is a standard Nintendo DS image that
   boots on DS hardware, flashcarts, and DeSmuME.
-- The current ELF is about 308 KB text/data with about 512 KB static BSS
-  (including the two 96 KB game-over blur buffers and the two 16bpp bottom
-  screen buffers).  It fits comfortably under the 4 MB DS limit.
+- The current ELF is about 314 KB text/data with about 709 KB static BSS
+  (including the three 96 KB game-over blur buffers, the two 96 KB screen RAM
+  canvases and their templates).  It fits comfortably under the 4 MB DS limit.
 - Parallel-make race fix: the stock makefile lets `audio.c` start as soon as
   `soundbank.h` exists, while `soundbank_bin.h` is emitted by the
   `soundbank.c.o` recipe.  The Makefile adds an explicit dependency from

@@ -1,9 +1,10 @@
 // Native Nintendo DS 2D renderer for Block Blast DS by MapDex.
 //
 // Top screen:    16bpp direct-colour bitmap, double-buffered in VRAM A/B.
+//                Drawing goes into a cached main-RAM canvas and is DMA'd into
+//                the hidden VRAM back buffer while the bottom frame is drawn.
 // Bottom screen: 16bpp direct-colour bitmap, single-buffered in VRAM C
-//                (128KB).  Drawing goes into a main-RAM canvas which is
-//                copied to VRAM C during VBlank.
+//                (128KB).  Its main-RAM canvas is DMA'd to VRAM C during VBlank.
 // Both screens use MODE_5_2D extended bitmap backgrounds with no 3D engine.
 #ifndef RENDER_H
 #define RENDER_H

@@ -33,13 +33,16 @@ static int s_botBg;
 // Pre-rendered static background layers in main RAM.  Copying these with the
 // optimised libnds memcpy() is cheaper than recomputing gradients and card
 // borders on every frame.
-static u16 s_topTemplate[TOP_PIXELS] __attribute__((aligned(4)));
-static u16 s_botTemplate[BOT_PIXELS] __attribute__((aligned(4)));
+static u16 s_topTemplate[TOP_PIXELS] __attribute__((aligned(32)));
+static u16 s_botTemplate[BOT_PIXELS] __attribute__((aligned(32)));
 
-// Main RAM 16bpp canvas for the single-buffered bottom screen.  Drawing happens
-// in cached RAM (full alpha blending, smooth text and gradients), then the
-// visible 256x192 rows are copied to VRAM C during VBlank.
-static u16 s_botCanvas[BOT_PIXELS] __attribute__((aligned(4)));
+// Main RAM 16bpp canvases.  Both screens are rendered in cached RAM (full
+// alpha blending, smooth text/gradients) and transferred to VRAM with DMA:
+//   - top: async DMA channel 1 into the hidden VRAM back buffer while the
+//     bottom frame is drawn; flipped at the next VBlank like before.
+//   - bottom: DMA channel 3 into the single VRAM C buffer during VBlank.
+static u16 s_topCanvas[TOP_PIXELS] __attribute__((aligned(32)));
+static u16 s_botCanvas[BOT_PIXELS] __attribute__((aligned(32)));
 
 // ---------------------------------------------------------------------------
 // Palette and colour helpers
@@ -106,12 +109,12 @@ static inline u16 rgb555_c(uint32_t c)
     return rgb555((int)((c >> 16) & 0xFF), (int)((c >> 8) & 0xFF), (int)(c & 0xFF));
 }
 
-// Blend a direct-colour source over a direct-colour destination.  a32 is
+// Blend two direct-colour values without touching memory.  a32 is
 // 0 (transparent) .. 32 (opaque).
-static inline u16 blend555(u16 dst, u16 src, int a32)
+static inline u16 blend555_col(u16 dst, u16 src, int a32)
 {
     if (a32 <= 0)
-        return dst;
+        return (u16)(dst | 0x8000);
     if (a32 >= 32)
         return src;
     int dr = dst & 31, dg = (dst >> 5) & 31, db = (dst >> 10) & 31;
@@ -120,6 +123,11 @@ static inline u16 blend555(u16 dst, u16 src, int a32)
     int g = dg + (((sg - dg) * a32) >> 5);
     int b = db + (((sb - db) * a32) >> 5);
     return (u16)(0x8000 | r | (g << 5) | (b << 10));
+}
+
+static inline u16 blend555(u16 dst, u16 src, int a32)
+{
+    return blend555_col(dst, src, a32);
 }
 
 static inline int alpha255_to_32(int a)
@@ -184,8 +192,23 @@ static void hspan16(u16 *fb, int x0, int x1, int y, u16 col, int a32)
     u16 *p = &fb[y * TOP_STRIDE + x0];
     int n = x1 - x0;
     if (a32 >= 32) {
-        while (n--)
+        // Opaque spans are the common case (board/aim cells, cards, panels):
+        // write 32 bits at a time once aligned, halving the store count.
+        if (((uintptr_t)p & 2) && n > 0) {
             *p++ = col;
+            n--;
+        }
+        if (n >= 2) {
+            uint32_t two = (uint32_t)col | ((uint32_t)col << 16);
+            uint32_t *w = (uint32_t *)p;
+            int nw = n >> 1;
+            while (nw--)
+                *w++ = two;
+            p += (n & ~1);
+            n &= 1;
+        }
+        if (n)
+            *p = col;
     } else {
         while (n--) {
             *p = blend555(*p, col, a32);
@@ -275,8 +298,10 @@ static void bot_colors_init(void)
     s_p_hint           = rgb555(120, 134, 200);
     s_p_button_txt     = rgb555(240, 244, 255);
     s_p_button_hint    = rgb555(150, 166, 232);
-    s_p_ghost_ok       = rgb555(255, 255, 255);
-    s_p_ghost_bad      = rgb555(244, 74, 74);
+    // Pre-blended ghost colours (~38% over the dark aim cell) so ghost cells
+    // can be drawn as opaque spans instead of alpha-blending every pixel.
+    s_p_ghost_ok       = rgb555(110, 114, 136);
+    s_p_ghost_bad      = rgb555(122, 55, 78);
     s_p_drag_shadow    = rgb555(6, 9, 26);
 }
 
@@ -593,18 +618,6 @@ static void deco_init(void)
     }
 }
 
-static void deco_update(fx_t dt)
-{
-    for (int i = 0; i < NUM_DECO; i++) {
-        Deco *d = &s_deco[i];
-        d->y -= fx_mul(d->speed, dt);
-        if (d->y < -d->size) {
-            d->y = FX_INT(TOP_H) + d->size;
-            d->x = fx_mul(fx_rand01(), FX_INT(TOP_W));
-        }
-    }
-}
-
 static void deco_draw(u16 *fb)
 {
     for (int i = 0; i < NUM_DECO; i++) {
@@ -621,6 +634,13 @@ static void deco_draw(u16 *fb)
 // ---------------------------------------------------------------------------
 // Block rendering
 // ---------------------------------------------------------------------------
+// Q16 reciprocals for the small face-row counts (1..16) used by the block
+// gradient.  Avoids a software integer division on every face row.
+static const uint32_t s_recip16[17] = {
+    0, 65536, 32768, 21845, 16384, 13107, 10922, 9362, 8192,
+    7281, 6553, 5957, 5461, 5041, 4681, 4369, 4096
+};
+
 static void draw_block16(u16 *fb, int x, int y, int size, int col,
                          int alpha255, fx_t scale)
 {
@@ -656,6 +676,10 @@ static void draw_block16(u16 *fb, int x, int y, int size, int col,
     u16 c_right = rgb555(rr, rg, rb);
     u16 c_bottom = rgb555(br, bg, bb);
     int a32 = alpha255_to_32(alpha255);
+    int faceRows = s - 2 * b;
+    int denom = (faceRows > 1) ? (faceRows - 1) : 1;
+    int inv = s_recip16[denom <= 16 ? denom : 16];
+    int dfr = fr - hr, dfg = fg - hg, dfb = fb_ - hb;
 
     for (int row = 0; row < s; row++) {
         int yy = y0 + row;
@@ -664,17 +688,86 @@ static void draw_block16(u16 *fb, int x, int y, int size, int col,
         } else if (row >= s - b) {
             hspan16(fb, x0, x0 + s, yy, c_bottom, a32);
         } else {
-            // Face gradient, darker toward the bottom.
-            int faceRows = s - 2 * b;
+            // Face gradient, darker toward the bottom.  t is k/denom in Q16.
             int k = row - b;
-            int denom = (faceRows > 1) ? (faceRows - 1) : 1;
-            u16 c_face = rgb555(hr + ((fr - hr) * k) / denom,
-                                hg + ((fg - hg) * k) / denom,
-                                hb + ((fb_ - hb) * k) / denom);
+            int t = k * inv;
+            u16 c_face = rgb555(hr + ((dfr * t) >> 16),
+                                hg + ((dfg * t) >> 16),
+                                hb + ((dfb * t) >> 16));
             hspan16(fb, x0, x0 + s, yy, c_face, a32);
             hspan16(fb, x0, x0 + b, yy, c_left, a32);
             hspan16(fb, x0 + s - b, x0 + s, yy, c_right, a32);
         }
+    }
+}
+
+// Same shaded block as draw_block16(), but for a translucent preview over a
+// known uniform background: each shade colour is blended once and then drawn
+// with fast opaque spans instead of alpha-blending every pixel.
+static void draw_block16_faded(u16 *fb, int x, int y, int size, int col,
+                               int alpha255, fx_t scale, u16 bg)
+{
+    if (size <= 0 || alpha255 <= 0)
+        return;
+    int s = (int)(((int64_t)size * scale) >> 16);
+    if (s < 2)
+        return;
+    int x0 = x + (size - s) / 2;
+    int y0 = y + (size - s) / 2;
+    int margin = (s >= 8) ? 1 : 0;
+    x0 += margin;
+    y0 += margin;
+    s -= margin * 2;
+    if (s < 2)
+        return;
+
+    int b = s / 5;
+    if (b < 1) b = 1;
+    if (b > 3) b = 3;
+
+    int tr, tg, tb, lr, lg, lb, rr, rg, rb, br, bg_, bb, hr, hg, hb, fr, fg, fb_;
+    shade_rgb(col, 42, &tr, &tg, &tb);
+    shade_rgb(col, 16, &lr, &lg, &lb);
+    shade_rgb(col, -28, &rr, &rg, &rb);
+    shade_rgb(col, -42, &br, &bg_, &bb);
+    shade_rgb(col, 14, &hr, &hg, &hb);
+    shade_rgb(col, 0, &fr, &fg, &fb_);
+
+    int a32 = alpha255_to_32(alpha255);
+    u16 c_top = blend555_col(bg, rgb555(tr, tg, tb), a32);
+    u16 c_left = blend555_col(bg, rgb555(lr, lg, lb), a32);
+    u16 c_right = blend555_col(bg, rgb555(rr, rg, rb), a32);
+    u16 c_bottom = blend555_col(bg, rgb555(br, bg_, bb), a32);
+    int faceRows = s - 2 * b;
+    int denom = (faceRows > 1) ? (faceRows - 1) : 1;
+    int inv = s_recip16[denom <= 16 ? denom : 16];
+    int dfr = fr - hr, dfg = fg - hg, dfb = fb_ - hb;
+
+    for (int row = 0; row < s; row++) {
+        int yy = y0 + row;
+        if (row < b) {
+            hspan16(fb, x0, x0 + s, yy, c_top, 32);
+        } else if (row >= s - b) {
+            hspan16(fb, x0, x0 + s, yy, c_bottom, 32);
+        } else {
+            int k = row - b;
+            int t = k * inv;
+            u16 face = rgb555(hr + ((dfr * t) >> 16),
+                              hg + ((dfg * t) >> 16),
+                              hb + ((dfb * t) >> 16));
+            hspan16(fb, x0, x0 + s, yy, blend555_col(bg, face, a32), 32);
+            hspan16(fb, x0, x0 + b, yy, c_left, 32);
+            hspan16(fb, x0 + s - b, x0 + s, yy, c_right, 32);
+        }
+    }
+}
+
+static void draw_shape16_faded(u16 *fb, const Shape *sh, int px, int py,
+                               int cell, int alpha255, fx_t scale, u16 bg)
+{
+    for (int i = 0; i < sh->n; i++) {
+        draw_block16_faded(fb, px + sh->cx[i] * cell, py + sh->cy[i] * cell,
+                           cell, sh->color, alpha255, scale, bg);
     }
 }
 
@@ -743,6 +836,25 @@ static void top_template_init(void)
     text_top(s_topTemplate, "SCORE", pcx, PANEL_SCORE_Y + 6, BB_FONT_SMALL, labelCol, 1);
     text_top(s_topTemplate, "BEST",  pcx, PANEL_BEST_Y + 5,  BB_FONT_SMALL, labelCol, 1);
     text_top(s_topTemplate, "COMBO", pcx, PANEL_COMBO_Y + 5, BB_FONT_SMALL, labelCol, 1);
+
+    // Bake the slowly drifting background decor and the normal zero-danger
+    // board frame/empty cells into the template.  draw_top() then copies this
+    // complete static layer once per frame instead of alpha-blending 12 decor
+    // blocks and filling 64 empty cells every frame.
+    deco_draw(s_topTemplate);
+
+    round_rect16(s_topTemplate, BOARD_PX - 7, BOARD_PY - 7,
+                 BOARD_SZ + 14, BOARD_SZ + 14, 8, rgb555(30, 40, 96), 32);
+    round_rect16(s_topTemplate, BOARD_PX - 4, BOARD_PY - 4,
+                 BOARD_SZ + 8, BOARD_SZ + 8, 6, rgb555(10, 14, 38), 32);
+    u16 emptyCell = rgb555(20, 27, 62);
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            fill_rect16(s_topTemplate, BOARD_PX + x * CELL + 1,
+                        BOARD_PY + y * CELL + 1, CELL - 2, CELL - 2,
+                        emptyCell, 32);
+        }
+    }
 }
 
 static void bot_template_init(void)
@@ -754,6 +866,31 @@ static void bot_template_init(void)
         u16 c = rgb555(mix_ch(11, 18, t), mix_ch(15, 25, t),
                        mix_ch(40, 64, t));
         hspan16(s_botTemplate, 0, BOT_W, y, c, 32);
+    }
+
+    // Bake the unselected tray slots and the normal zero-danger aim grid
+    // (frame + 64 empty cells) into the template.  bot_draw_play() only
+    // redraws these when a slot is selected or danger is heating the board.
+    round_rect16(s_botTemplate, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10,
+                 AIM_SZ + 10, 6, rgb555(26, 35, 86), 32);
+    round_rect16(s_botTemplate, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4,
+                 AIM_SZ + 4, 4, s_p_frame_inner, 32);
+    u16 emptyAim = rgb555(19, 26, 60);
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            fill_rect16(s_botTemplate, AIM_X + x * AIM_CELL + 1,
+                        AIM_Y + y * AIM_CELL + 1, AIM_CELL - 2, AIM_CELL - 2,
+                        emptyAim, 32);
+        }
+    }
+
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        int ox, oy;
+        slot_center(i, &ox, &oy);
+        round_rect16(s_botTemplate, ox - SLOT_W / 2 + 4, TRAY_Y, SLOT_W - 8,
+                     BOT_H - TRAY_Y - 4, 7, s_p_tray_outer, 32);
+        round_rect16(s_botTemplate, ox - SLOT_W / 2 + 6, TRAY_Y + 2,
+                     SLOT_W - 12, BOT_H - TRAY_Y - 8, 6, s_p_tray_inner, 32);
     }
 }
 
@@ -846,46 +983,61 @@ static void top_draw_board(App *a, u16 *fb)
     fx_t heat = fx_mul(dg, pulse);
     int heatI = clamp_i(fx_to_int(heat * 100), 0, 100);
 
-    // Danger halo: a few hollow rounded rings rather than a filled glow, so
-    // crowded boards stay cheap to draw.
-    if (dg > FX(0.02f)) {
-        for (int i = 3; i >= 1; i--) {
-            int pad = 7 + i * 4;
-            // heat (Q16 0..1) * FX(44/i) is a Q32 product; shift 32 to get
-            // the 0..44 alpha value instead of saturating to opaque red.
-            int a = clamp_i((int)(((int64_t)heat * FX(44.0f / (float)i)) >> 32), 0, 255);
-            u16 ringCol = rgb555(235, 60, 80);
-            fill_rect16(fb, bx - pad, by - pad, BOARD_SZ + pad * 2, 4, ringCol,
-                        alpha255_to_32(a));
-            fill_rect16(fb, bx - pad, by + BOARD_SZ + pad - 4, BOARD_SZ + pad * 2, 4,
-                        ringCol, alpha255_to_32(a));
-            fill_rect16(fb, bx - pad, by - pad + 4, 4, BOARD_SZ + pad * 2 - 8,
-                        ringCol, alpha255_to_32(a));
-            fill_rect16(fb, bx + BOARD_SZ + pad - 4, by - pad + 4, 4,
-                        BOARD_SZ + pad * 2 - 8, ringCol, alpha255_to_32(a));
-        }
-    }
-
-    // Board frame heats toward red as the board fills up.
-    int fr = mix_ch(30, 188, heatI * 255 / 100);
-    int fg = mix_ch(40, 34, heatI * 255 / 100);
-    int fb_ = mix_ch(96, 52, heatI * 255 / 100);
-    round_rect16(fb, bx - 7, by - 7, BOARD_SZ + 14, BOARD_SZ + 14, 8,
-                 rgb555(fr, fg, fb_), 32);
-    round_rect16(fb, bx - 4, by - 4, BOARD_SZ + 8, BOARD_SZ + 8, 6,
-                 rgb555(10, 14, 38), 32);
-
     int dgi = fx_to_int(dg * 100);
     u16 emptyCell = rgb555(mix_ch(20, 46, dgi * 255 / 100),
                            mix_ch(27, 22, dgi * 255 / 100),
                            mix_ch(62, 42, dgi * 255 / 100));
 
-    // Empty cells form the floor of the tray.
-    for (int y = 0; y < BOARD_H; y++) {
-        for (int x = 0; x < BOARD_W; x++) {
-            if (a->g.board[y][x] < 0)
-                fill_rect16(fb, bx + x * CELL + 1, by + y * CELL + 1,
-                            CELL - 2, CELL - 2, emptyCell, 32);
+    // Normal play uses the board frame/empty cells already baked into
+    // s_topTemplate: no frame redraw or 64 cell fills needed.  Danger heat or
+    // screen shake switches to the full dynamic board draw below.
+    bool boardStatic = (dg == 0 && sx == 0 && sy == 0);
+    if (!boardStatic) {
+        if (sx != 0 || sy != 0) {
+            // Erase the baked board at its original position before drawing
+            // the shaken copy shifted.
+            for (int y = 0; y < TOP_H; y++) {
+                memcpy(fb + y * TOP_STRIDE, s_topTemplate + y * TOP_STRIDE,
+                       168 * sizeof(u16));
+            }
+        }
+
+        // Danger halo: a few hollow rounded rings rather than a filled glow,
+        // so crowded boards stay cheap to draw.
+        if (dg > FX(0.02f)) {
+            for (int i = 3; i >= 1; i--) {
+                int pad = 7 + i * 4;
+                // heat (Q16 0..1) * FX(44/i) is a Q32 product; shift 32 to get
+                // the 0..44 alpha value instead of saturating to opaque red.
+                int a = clamp_i((int)(((int64_t)heat * FX(44.0f / (float)i)) >> 32), 0, 255);
+                u16 ringCol = rgb555(235, 60, 80);
+                fill_rect16(fb, bx - pad, by - pad, BOARD_SZ + pad * 2, 4,
+                            ringCol, alpha255_to_32(a));
+                fill_rect16(fb, bx - pad, by + BOARD_SZ + pad - 4,
+                            BOARD_SZ + pad * 2, 4, ringCol, alpha255_to_32(a));
+                fill_rect16(fb, bx - pad, by - pad + 4, 4,
+                            BOARD_SZ + pad * 2 - 8, ringCol, alpha255_to_32(a));
+                fill_rect16(fb, bx + BOARD_SZ + pad - 4, by - pad + 4, 4,
+                            BOARD_SZ + pad * 2 - 8, ringCol, alpha255_to_32(a));
+            }
+        }
+
+        // Board frame heats toward red as the board fills up.
+        int fr = mix_ch(30, 188, heatI * 255 / 100);
+        int fg = mix_ch(40, 34, heatI * 255 / 100);
+        int fb_ = mix_ch(96, 52, heatI * 255 / 100);
+        round_rect16(fb, bx - 7, by - 7, BOARD_SZ + 14, BOARD_SZ + 14, 8,
+                     rgb555(fr, fg, fb_), 32);
+        round_rect16(fb, bx - 4, by - 4, BOARD_SZ + 8, BOARD_SZ + 8, 6,
+                     rgb555(10, 14, 38), 32);
+
+        // Empty cells form the floor of the tray.
+        for (int y = 0; y < BOARD_H; y++) {
+            for (int x = 0; x < BOARD_W; x++) {
+                if (a->g.board[y][x] < 0)
+                    fill_rect16(fb, bx + x * CELL + 1, by + y * CELL + 1,
+                                CELL - 2, CELL - 2, emptyCell, 32);
+            }
         }
     }
 
@@ -948,30 +1100,37 @@ static void top_draw_board(App *a, u16 *fb)
                                         rgb555(255, 255, 255), a32);
                     }
                 }
-                draw_shape16(fb, sh, bx + a->ghost.gx * CELL,
-                             by + a->ghost.gy * CELL, CELL, 140, FX_ONE);
+                // Preview ghost is always over empty cells, so pre-blend its
+                // shades with emptyCell once and draw fast opaque spans.
+                draw_shape16_faded(fb, sh, bx + a->ghost.gx * CELL,
+                                   by + a->ghost.gy * CELL, CELL, 140,
+                                   FX_ONE, emptyCell);
+                u16 ghostHi = blend555_col(emptyCell, rgb555(255, 255, 255),
+                                          alpha255_to_32(110));
                 for (int i = 0; i < sh->n; i++) {
                     int cx = bx + (a->ghost.gx + sh->cx[i]) * CELL;
                     int cy = by + (a->ghost.gy + sh->cy[i]) * CELL;
                     fill_rect16(fb, cx + 1, cy + 1, CELL - 2, 2,
-                                rgb555(255, 255, 255), alpha255_to_32(110));
+                                ghostHi, 32);
                 }
             } else {
+                u16 badCell = blend555_col(emptyCell, rgb555(244, 74, 74),
+                                           alpha255_to_32(92));
                 for (int i = 0; i < sh->n; i++) {
                     int gx = a->ghost.gx + sh->cx[i];
                     int gy = a->ghost.gy + sh->cy[i];
                     if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H) {
                         fill_rect16(fb, bx + gx * CELL + 1, by + gy * CELL + 1,
-                                    CELL - 2, CELL - 2, rgb555(244, 74, 74),
-                                    alpha255_to_32(92));
+                                    CELL - 2, CELL - 2, badCell, 32);
                     }
                 }
             }
         } else {
             // Floating free-form while aiming off-grid (kept inside the
-            // screen so it remains visible while being lifted).
-            draw_shape16(fb, sh, a->ghost.floatX, a->ghost.floatY, CELL, 102,
-                         FX(0.95f));
+            // screen so it remains visible while being lifted).  Pre-blend
+            // over the dark backdrop so no per-pixel alpha blend is needed.
+            draw_shape16_faded(fb, sh, a->ghost.floatX, a->ghost.floatY, CELL,
+                               102, FX(0.95f), rgb555(16, 22, 58));
         }
     }
 
@@ -1058,8 +1217,8 @@ static void top_draw_overlays(App *a, u16 *fb)
     const int pcx = TOP_W / 2;
     u16 shadow = rgb555(8, 10, 30);
     if (a->state == ST_TITLE) {
-        fill_rect16(fb, 0, 0, TOP_W, TOP_H, rgb555(8, 10, 30),
-                    alpha255_to_32(244));
+        // The title background is rendered opaque by the fast path in
+        // draw_top(), so no full-screen alpha veil is needed here.
 
         // Big colourful logo; each letter bobs gently.
         static const char *logo = "BLOCK BLAST";
@@ -1109,59 +1268,53 @@ static void top_draw_overlays(App *a, u16 *fb)
         return;
     }
 
-    if (a->state == ST_OVER && a->overT > FX(0.9f)) {
-        fx_t k = (a->overT - FX(0.9f)) / FX(0.5f);
-        k = FX_CLAMP01(k);
-        fill_rect16(fb, 0, 0, TOP_W, TOP_H, rgb555(8, 10, 30),
-                    alpha255_to_32(fx_to_int(k * 175)));
-        if (a->overT > FX(1.2f)) {
-            static const int overFonts[] = { BB_FONT_LARGE, BB_FONT_MEDIUM, BB_FONT_BODY };
-            fx_t in = ease_out_back((a->overT - FX(1.2f)) / FX(0.35f));
-            int yoff = (in < FX_ONE) ? fx_to_int((FX_ONE - in) * 10) / 2 : 0;
-            text_top_shadow(fb, "GAME OVER", pcx, 28 + yoff, BB_FONT_LARGE,
-                            rgb555(255, 120, 120), shadow, 1);
-            text_top(fb, "SCORE", pcx, 72, BB_FONT_SMALL,
-                     rgb555(150, 166, 232), 1);
-            snprintf(tb, sizeof(tb), "%lu", (unsigned long)a->scoreDisp);
-            int vf = fit_font(tb, 190, overFonts, 3);
-            text_top_shadow(fb, tb, pcx, 86, vf, rgb555(255, 255, 255), shadow, 1);
-            if (a->newBest) {
-                fx_t p = FX_ONE + fx_mul(FX(0.10f), sin_clock(a->time, FX(1.432f), 0));
-                int r, g, b;
-                shade_rgb(COL_YELLOW, 25 + fx_to_int(p * 10), &r, &g, &b);
-                text_top_shadow(fb, "NEW BEST!", pcx, 128, BB_FONT_MEDIUM,
-                                rgb555(r, g, b), shadow, 1);
-            } else {
-                snprintf(tb, sizeof(tb), "BEST %lu", (unsigned long)a->g.best);
-                text_top(fb, tb, pcx, 128, BB_FONT_MEDIUM, rgb555(250, 214, 92), 1);
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
-// Game-over background blur
+// Game-over background blur + animated dissolve (top and bottom screens)
 //
-// The top-screen game-over panel is drawn over a blurred snapshot of the
-// board, HUD and backdrop so the background cannot compete with the text.
-// The snapshot is captured once (just as the veil starts to fade in) and
-// reused, so the blur costs nothing during normal play and the 60 fps loop
-// only pays for one 96 KB copy per frame while the game-over panel is shown.
+// When the game ends, the final gameplay frame of each screen is blurred
+// (two-pass 9x9 box blur) and darkened into a target image.  Instead of
+// popping the blur in, the screens dissolve from the sharp frame to the
+// target over OVER_FADE_TIME using a 64-level 8x8 Bayer pattern: each frame
+// reveals only the pixels for the newly crossed levels, so the whole blur
+// animation costs roughly one screen copy spread over ~45 frames.
 // ---------------------------------------------------------------------------
 #define OVER_BLUR_RADIUS  4
 #define OVER_BLUR_WINDOW  (OVER_BLUR_RADIUS * 2 + 1)
 #define OVER_BLUR_HALF    (OVER_BLUR_WINDOW / 2)
+#define OVER_FADE_TIME    FX(0.75f)
 
-static u16 s_overBlurTmp[TOP_PIXELS] __attribute__((aligned(4)));
-static u16 s_overBlurImage[TOP_PIXELS] __attribute__((aligned(4)));
-static bool s_overBlurReady;
+static u16 s_overBlurTmp[TOP_PIXELS] __attribute__((aligned(32)));
+static u16 s_overTopTgt[TOP_PIXELS] __attribute__((aligned(32)));
+static u16 s_overBotTgt[BOT_PIXELS] __attribute__((aligned(32)));
 
-static void over_blur_capture(const u16 *src)
+static const uint8_t s_bayer8[8][8] = {
+    {  0, 32,  8, 40,  2, 34, 10, 42 },
+    { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44,  4, 36, 14, 46,  6, 38 },
+    { 60, 28, 52, 20, 62, 30, 54, 22 },
+    {  3, 35, 11, 43,  1, 33,  9, 41 },
+    { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47,  7, 39, 13, 45,  5, 37 },
+    { 63, 31, 55, 23, 61, 29, 53, 21 },
+};
+static uint8_t s_bayerInv[64];
+
+static void over_init_pattern(void)
+{
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            s_bayerInv[s_bayer8[y][x]] = (uint8_t)(y * 8 + x);
+}
+
+// Blur src into dst and blend the result toward dark navy by darkA32/32.
+static void over_blur_target(const u16 *src, u16 *dst, int darkA32)
 {
     // Horizontal box pass: src -> s_overBlurTmp.
     for (int y = 0; y < TOP_H; y++) {
         const u16 *row = src + y * TOP_STRIDE;
-        u16 *dst = s_overBlurTmp + y * TOP_STRIDE;
+        u16 *tmp = s_overBlurTmp + y * TOP_STRIDE;
         int sr = 0, sg = 0, sb = 0;
         for (int k = -OVER_BLUR_RADIUS; k <= OVER_BLUR_RADIUS; k++) {
             int x = clamp_i(k, 0, TOP_W - 1);
@@ -1174,7 +1327,7 @@ static void over_blur_capture(const u16 *src)
             int r = (sr + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
             int g = (sg + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
             int b = (sb + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
-            dst[x] = (u16)(0x8000 | r | (g << 5) | (b << 10));
+            tmp[x] = (u16)(0x8000 | r | (g << 5) | (b << 10));
 
             int xo = clamp_i(x - OVER_BLUR_RADIUS, 0, TOP_W - 1);
             int xi = clamp_i(x + OVER_BLUR_RADIUS + 1, 0, TOP_W - 1);
@@ -1186,7 +1339,8 @@ static void over_blur_capture(const u16 *src)
         }
     }
 
-    // Vertical box pass: s_overBlurTmp -> s_overBlurImage.
+    // Vertical box pass: s_overBlurTmp -> dst, with dark-veil blend.
+    // Dark navy rgb(8,10,30) in 5-bit channels is (1, 1, 3).
     for (int x = 0; x < TOP_W; x++) {
         int sr = 0, sg = 0, sb = 0;
         for (int k = -OVER_BLUR_RADIUS; k <= OVER_BLUR_RADIUS; k++) {
@@ -1200,7 +1354,10 @@ static void over_blur_capture(const u16 *src)
             int r = (sr + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
             int g = (sg + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
             int b = (sb + OVER_BLUR_HALF) / OVER_BLUR_WINDOW;
-            s_overBlurImage[y * TOP_STRIDE + x] =
+            r = r + (((1 - r) * darkA32) >> 5);
+            g = g + (((1 - g) * darkA32) >> 5);
+            b = b + (((3 - b) * darkA32) >> 5);
+            dst[y * TOP_STRIDE + x] =
                 (u16)(0x8000 | r | (g << 5) | (b << 10));
 
             int yo = clamp_i(y - OVER_BLUR_RADIUS, 0, TOP_H - 1);
@@ -1214,29 +1371,268 @@ static void over_blur_capture(const u16 *src)
     }
 }
 
+// Reveal one Bayer level (768 pixels) from target into the canvas.
+static void over_reveal_level(u16 *fb, const u16 *tgt, int level)
+{
+    int pos = s_bayerInv[level];
+    int dx = pos & 7;
+    int dy = pos >> 3;
+    for (int by = 0; by < TOP_H; by += 8) {
+        u16 *frow = fb + (by + dy) * TOP_STRIDE + dx;
+        const u16 *trow = tgt + (by + dy) * TOP_STRIDE + dx;
+        for (int bx = 0; bx < TOP_W; bx += 8)
+            frow[bx] = trow[bx];
+    }
+}
+
+static int s_overReveal;
+static int s_overTopStage;
+static int s_overBotStage;
+static uint32_t s_overDrawnScore;
+
+// ---------------------------------------------------------------------------
+// Incremental (dirty-region) play updates
+//
+// Copying a full 96 KB template into each RAM canvas every frame is very slow
+// on real hardware.  During normal gameplay both canvases start as a copy of
+// their template and only the regions that were dynamic last frame are
+// restored from the template before drawing the new frame.
+// ---------------------------------------------------------------------------
+typedef struct {
+    int x, y, w, h;
+    bool valid;
+} DirtyRect;
+
+static void restore_tpl_rect(u16 *fb, const u16 *tpl, int x, int y, int w, int h)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > TOP_W) w = TOP_W - x;
+    if (y + h > TOP_H) h = TOP_H - y;
+    if (w <= 0 || h <= 0)
+        return;
+    for (int yy = 0; yy < h; yy++) {
+        memcpy(fb + (y + yy) * TOP_STRIDE + x,
+               tpl + (y + yy) * TOP_STRIDE + x,
+               (size_t)w * sizeof(u16));
+    }
+}
+
+static bool fx_any_active(void)
+{
+    for (int i = 0; i < MAX_PARTICLES; i++)
+        if (s_part[i].on) return true;
+    for (int i = 0; i < MAX_POPUPS; i++)
+        if (s_pop[i].on) return true;
+    return false;
+}
+
+static bool top_effects_active(const App *a)
+{
+    if (a->praise.dur > 0 && a->praise.t < a->praise.dur)
+        return true;
+    return fx_any_active();
+}
+
+static uint64_t top_dynamic_cells(const App *a)
+{
+    uint64_t m = 0;
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            bool dyn = a->g.board[y][x] >= 0;
+            if (a->ghost.show && a->ghost.inBounds && a->ghost.valid &&
+                s_prevLines > 0 && (s_prevRows[y] || s_prevCols[x]))
+                dyn = true;
+            for (int i = 0; i < a->numDying; i++) {
+                if (a->dying[i].gx == x && a->dying[i].gy == y)
+                    dyn = true;
+            }
+            if (dyn)
+                m |= (uint64_t)1 << (y * BOARD_W + x);
+        }
+    }
+    if (a->ghost.show && a->ghost.inBounds) {
+        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+        for (int i = 0; i < sh->n; i++) {
+            int gx = a->ghost.gx + sh->cx[i];
+            int gy = a->ghost.gy + sh->cy[i];
+            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
+                m |= (uint64_t)1 << (gy * BOARD_W + gx);
+        }
+    }
+    return m;
+}
+
+static DirtyRect top_float_rect(const App *a)
+{
+    DirtyRect r = { 0, 0, 0, 0, false };
+    if (a->ghost.show && !a->ghost.inBounds) {
+        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+        r.x = a->ghost.floatX - 2;
+        r.y = a->ghost.floatY - 2;
+        r.w = sh->w * CELL + 4;
+        r.h = sh->h * CELL + 4;
+        r.valid = true;
+    }
+    return r;
+}
+
+static bool s_topPlayActive;
+static bool s_topPrevFullBoard;
+static bool s_topPrevEffects;
+static uint64_t s_topPrevCells;
+static DirtyRect s_topPrevFloat;
+
+static void top_title_bg(u16 *fb)
+{
+    // Opaque pre-darkened version of the normal top backdrop.  Drawing this
+    // directly avoids copying the template and alpha-blending a full-screen
+    // veil every frame on the title screen.
+    for (int y = 0; y < TOP_H; y++) {
+        int t = (y * 255) / (TOP_H - 1);
+        int r = mix_ch(16, 24, t);
+        int g = mix_ch(22, 32, t);
+        int b = mix_ch(58, 82, t);
+        // Same visual result as (background * 11/255) + (8,10,30)*244/255.
+        r = mix_ch(8, r, 11);
+        g = mix_ch(10, g, 11);
+        b = mix_ch(30, b, 11);
+        hspan16(fb, 0, TOP_W, y, rgb555(r, g, b), 32);
+    }
+}
+
+static void top_draw_gameover_ui(App *a, u16 *fb)
+{
+    // The canvas already contains the animated blur dissolve (or the final
+    // blurred/darkened image once overT >= OVER_FADE_TIME).
+    if (a->overT < OVER_FADE_TIME)
+        return;
+
+    if (a->overT <= FX(1.2f))
+        return;
+
+    const int pcx = TOP_W / 2;
+    u16 shadow = rgb555(8, 10, 30);
+    static const int overFonts[] = { BB_FONT_LARGE, BB_FONT_MEDIUM, BB_FONT_BODY };
+
+    if (s_overTopStage == 0) {
+        text_top_shadow(fb, "GAME OVER", pcx, 28, BB_FONT_LARGE,
+                        rgb555(255, 120, 120), shadow, 1);
+        text_top(fb, "SCORE", pcx, 72, BB_FONT_SMALL,
+                 rgb555(150, 166, 232), 1);
+        s_overTopStage = 1;
+        s_overDrawnScore = 0xFFFFFFFFu;
+    }
+
+    // Score value only needs redrawing while the ticker is still settling.
+    if (a->scoreDisp != s_overDrawnScore) {
+        restore_tpl_rect(fb, s_overTopTgt, 32, 86, 192, 36);
+        char tb[32];
+        snprintf(tb, sizeof(tb), "%lu", (unsigned long)a->scoreDisp);
+        int vf = fit_font(tb, 190, overFonts, 3);
+        text_top_shadow(fb, tb, pcx, 86, vf, rgb555(255, 255, 255),
+                        shadow, 1);
+        s_overDrawnScore = a->scoreDisp;
+    }
+
+    if (a->newBest) {
+        // Pulsing gold text: restore its small box and redraw each frame.
+        restore_tpl_rect(fb, s_overTopTgt, 32, 124, 192, 30);
+        fx_t p = FX_ONE + fx_mul(FX(0.10f), sin_clock(a->time, FX(1.432f), 0));
+        int r, g, b;
+        shade_rgb(COL_YELLOW, 25 + fx_to_int(p * 10), &r, &g, &b);
+        text_top_shadow(fb, "NEW BEST!", pcx, 128, BB_FONT_MEDIUM,
+                        rgb555(r, g, b), shadow, 1);
+    } else if (s_overTopStage == 1) {
+        char tb[32];
+        snprintf(tb, sizeof(tb), "BEST %lu", (unsigned long)a->g.best);
+        text_top(fb, tb, pcx, 128, BB_FONT_MEDIUM, rgb555(250, 214, 92), 1);
+        s_overTopStage = 2;
+    }
+}
+
 static void draw_top(App *a, u16 *fb)
 {
-    memcpy(fb, s_topTemplate, sizeof(s_topTemplate));
-    deco_draw(fb);
+    if (a->state == ST_TITLE) {
+        s_topPlayActive = false;
+        s_topPrevEffects = false;
+        s_topPrevFullBoard = false;
+        top_title_bg(fb);
+        top_draw_overlays(a, fb);
+        top_draw_particles(fb);
+        top_draw_popups(fb);
+        return;
+    }
+
+    if (a->state == ST_OVER) {
+        // Game-over background blur/dissolve and UI are handled incrementally
+        // by render_frame() / top_draw_gameover_ui().
+        s_topPlayActive = false;
+        top_draw_gameover_ui(a, fb);
+        return;
+    }
+
+    if (a->state != ST_PLAY) {
+        // Pause screen: keep the simple full-template path.
+        s_topPlayActive = false;
+        dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
+        top_draw_board(a, fb);
+        top_draw_hud(a, fb);
+        top_draw_praise(fb, a);
+        top_draw_overlays(a, fb);
+        top_draw_particles(fb);
+        top_draw_popups(fb);
+        return;
+    }
+
+    // Normal gameplay: incremental dirty-region update.
+    bool effects = top_effects_active(a);
+    bool dangerOrShake = (a->danger != 0 || s_shakeX != 0 || s_shakeY != 0);
+    bool needFull = !s_topPlayActive || effects || s_topPrevEffects ||
+                    dangerOrShake || s_topPrevFullBoard;
+
+    if (needFull) {
+        dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
+    } else {
+        // Erase previous frame's dynamic board cells from the template.
+        uint64_t pm = s_topPrevCells;
+        while (pm) {
+            int bit = 0;
+            uint64_t t = pm;
+            while (!(t & 1)) { t >>= 1; bit++; }
+            pm &= pm - 1;
+            int cx = bit % BOARD_W;
+            int cy = bit / BOARD_W;
+            restore_tpl_rect(fb, s_topTemplate,
+                             BOARD_PX + cx * CELL - 1,
+                             BOARD_PY + cy * CELL - 1,
+                             CELL + 2, CELL + 2);
+        }
+        if (s_topPrevFloat.valid)
+            restore_tpl_rect(fb, s_topTemplate, s_topPrevFloat.x,
+                             s_topPrevFloat.y, s_topPrevFloat.w,
+                             s_topPrevFloat.h);
+
+        // HUD value boxes.
+        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                         PANEL_SCORE_Y + 20, PANEL_W - 4, PANEL_SCORE_H - 22);
+        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                         PANEL_BEST_Y + 20, PANEL_W - 4, PANEL_BEST_H - 22);
+        restore_tpl_rect(fb, s_topTemplate, PANEL_X + 2,
+                         PANEL_COMBO_Y + 22, PANEL_W - 4, PANEL_COMBO_H - 24);
+    }
 
     top_draw_board(a, fb);
     top_draw_hud(a, fb);
     top_draw_praise(fb, a);
-
-    // Blur the board/HUD behind the game-over veil.
-    if (a->state == ST_OVER && a->overT > FX(0.9f)) {
-        if (!s_overBlurReady) {
-            over_blur_capture(fb);
-            s_overBlurReady = true;
-        }
-        memcpy(fb, s_overBlurImage, sizeof(s_overBlurImage));
-    } else if (a->state != ST_OVER) {
-        s_overBlurReady = false;
-    }
-
-    top_draw_overlays(a, fb);       // particles and popups go on top of veils
     top_draw_particles(fb);
     top_draw_popups(fb);
+
+    s_topPrevCells = top_dynamic_cells(a);
+    s_topPrevFloat = top_float_rect(a);
+    s_topPrevFullBoard = dangerOrShake;
+    s_topPrevEffects = effects;
+    s_topPlayActive = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,36 +1649,43 @@ static void bot_draw_play(App *a, u16 *fb)
     int hi = clamp_i(fx_to_int(heat * 255), 0, 255);
     int dgi = clamp_i(fx_to_int(dg * 255), 0, 255);
 
-    u16 heatFrame = rgb555(mix_ch(26, 176, hi), mix_ch(35, 40, hi),
-                           mix_ch(86, 52, hi));
-    round_rect16(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10, AIM_SZ + 10, 6,
-                 heatFrame, 32);
-    round_rect16(fb, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4, AIM_SZ + 4, 4,
-                 s_p_frame_inner, 32);
+    // Normal play uses the aim-grid frame and 64 empty cells baked into
+    // s_botTemplate, so only filled cells need drawing.  Danger heat switches
+    // to the full dynamic frame/empty-cell redraw.
+    bool aimStatic = (dg == 0);
+    if (!aimStatic) {
+        u16 heatFrame = rgb555(mix_ch(26, 176, hi), mix_ch(35, 40, hi),
+                               mix_ch(86, 52, hi));
+        round_rect16(fb, AIM_X - 5, AIM_Y - 5, AIM_SZ + 10, AIM_SZ + 10, 6,
+                     heatFrame, 32);
+        round_rect16(fb, AIM_X - 2, AIM_Y - 2, AIM_SZ + 4, AIM_SZ + 4, 4,
+                     s_p_frame_inner, 32);
+    }
 
     u16 emptyAim = rgb555(mix_ch(19, 45, dgi), mix_ch(26, 21, dgi),
                           mix_ch(60, 40, dgi));
     for (int y = 0; y < BOARD_H; y++) {
         for (int x = 0; x < BOARD_W; x++) {
-            int cx = AIM_X + x * AIM_CELL;
-            int cy = AIM_Y + y * AIM_CELL;
             int c = a->g.board[y][x];
             if (c < 0) {
-                fill_rect16(fb, cx + 1, cy + 1, AIM_CELL - 2, AIM_CELL - 2,
-                            emptyAim, 32);
+                if (!aimStatic) {
+                    fill_rect16(fb, AIM_X + x * AIM_CELL + 1,
+                                AIM_Y + y * AIM_CELL + 1, AIM_CELL - 2,
+                                AIM_CELL - 2, emptyAim, 32);
+                }
             } else {
                 // Same smooth shaded block as the top board (gradient face,
                 // bevel bands and alpha blending are now possible here).
-                draw_block16(fb, cx, cy, AIM_CELL, c, 255, FX_ONE);
+                draw_block16(fb, AIM_X + x * AIM_CELL, AIM_Y + y * AIM_CELL,
+                             AIM_CELL, c, 255, FX_ONE);
             }
         }
     }
 
-    // Ghost on the mirror: alpha-blended in 16bpp.
+    // Ghost on the mirror: opaque pre-blended colour (no per-pixel blend).
     if (a->ghost.show && a->ghost.inBounds) {
         const Shape *sh = &g_shapes[a->ghost.shapeIdx];
         u16 gcol = a->ghost.valid ? s_p_ghost_ok : s_p_ghost_bad;
-        int ga = alpha255_to_32(97);
         for (int i = 0; i < sh->n; i++) {
             int gx = a->ghost.gx + sh->cx[i];
             int gy = a->ghost.gy + sh->cy[i];
@@ -1290,7 +1693,7 @@ static void bot_draw_play(App *a, u16 *fb)
                 continue;
             fill_rect16(fb, AIM_X + gx * AIM_CELL + 1,
                         AIM_Y + gy * AIM_CELL + 1, AIM_CELL - 2, AIM_CELL - 2,
-                        gcol, ga);
+                        gcol, 32);
         }
     }
 
@@ -1299,13 +1702,13 @@ static void bot_draw_play(App *a, u16 *fb)
         int ox, oy;
         slot_center(i, &ox, &oy);
         bool sel = a->cur.active && a->cur.slot == i;
-        round_rect16(fb, ox - SLOT_W / 2 + 4, TRAY_Y, SLOT_W - 8,
-                     BOT_H - TRAY_Y - 4, 7,
-                     sel ? s_p_tray_sel_outer : s_p_tray_outer, 32);
-        round_rect16(fb, ox - SLOT_W / 2 + 6, TRAY_Y + 2, SLOT_W - 12,
-                     BOT_H - TRAY_Y - 8, 6,
-                     sel ? s_p_tray_sel_inner : s_p_tray_inner, 32);
+        // Unselected slot panels are baked into s_botTemplate; only draw the
+        // highlight over the selected slot.
         if (sel) {
+            round_rect16(fb, ox - SLOT_W / 2 + 4, TRAY_Y, SLOT_W - 8,
+                         BOT_H - TRAY_Y - 4, 7, s_p_tray_sel_outer, 32);
+            round_rect16(fb, ox - SLOT_W / 2 + 6, TRAY_Y + 2, SLOT_W - 12,
+                         BOT_H - TRAY_Y - 8, 6, s_p_tray_sel_inner, 32);
             fill_rect16(fb, ox - SLOT_W / 2 + 10, TRAY_Y + 3, SLOT_W - 20, 2,
                         s_p_tray_sel_line, 32);
         }
@@ -1356,19 +1759,216 @@ static void bot_draw_play(App *a, u16 *fb)
             int cx = (a->drag.sx >> 16) - (sh->w * cell) / 2;
             int lift = fx_mul(FX_INT(DRAG_LIFT), k) >> 16;
             int cy = (a->drag.sy >> 16) - lift - (sh->h * cell) / 2;
-            int sha = alpha255_to_32(120);
             for (int i = 0; i < sh->n; i++)
                 fill_rect16(fb, cx + sh->cx[i] * cell + 3,
                             cy + sh->cy[i] * cell + 4, cell - 2, cell - 2,
-                            s_p_drag_shadow, sha);
+                            s_p_drag_shadow, 32);
             draw_shape16(fb, sh, cx, cy, cell, 255, FX_ONE);
         }
     }
 }
 
+static uint64_t bot_aim_cells(const App *a)
+{
+    uint64_t m = 0;
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            if (a->g.board[y][x] >= 0)
+                m |= (uint64_t)1 << (y * BOARD_W + x);
+        }
+    }
+    if (a->ghost.show && a->ghost.inBounds) {
+        const Shape *sh = &g_shapes[a->ghost.shapeIdx];
+        for (int i = 0; i < sh->n; i++) {
+            int gx = a->ghost.gx + sh->cx[i];
+            int gy = a->ghost.gy + sh->cy[i];
+            if (gx >= 0 && gx < BOARD_W && gy >= 0 && gy < BOARD_H)
+                m |= (uint64_t)1 << (gy * BOARD_W + gx);
+        }
+    }
+    return m;
+}
+
+static DirtyRect rect_invalid(void)
+{
+    DirtyRect r = { 0, 0, 0, 0, false };
+    return r;
+}
+
+static DirtyRect rect_make(int x, int y, int w, int h)
+{
+    DirtyRect r = { x, y, w, h, true };
+    return r;
+}
+
+static void bot_piece_rects(const App *a, DirtyRect tray[NUM_SLOTS],
+                            DirtyRect *retR, DirtyRect *dragR)
+{
+    for (int i = 0; i < NUM_SLOTS; i++) {
+        tray[i] = rect_invalid();
+        int si = a->g.slots[i];
+        if (si < 0)
+            continue;
+        if (a->drag.active && a->drag.slot == i)
+            continue;
+        if (a->ret.active && a->ret.slot == i)
+            continue;
+        const Shape *sh = &g_shapes[si];
+        int ox, oy;
+        slot_center(i, &ox, &oy);
+        fx_t k = ease_out_back(a->slotAnim[i]);
+        int cell = (int)(((int64_t)TRAY_CELL * k) >> 16);
+        if (cell < 2) cell = 2;
+        int px = ox - (sh->w * cell) / 2;
+        int py = oy - (sh->h * cell) / 2;
+        tray[i] = rect_make(px - 2, py - 2, sh->w * cell + 4,
+                            sh->h * cell + 4);
+    }
+
+    *retR = rect_invalid();
+    if (a->ret.active) {
+        int si = a->g.slots[a->ret.slot];
+        if (si >= 0) {
+            const Shape *sh = &g_shapes[si];
+            int ox, oy;
+            slot_center(a->ret.slot, &ox, &oy);
+            fx_t k = ease_out_quad(a->ret.t);
+            int cx = fx_lerp(FX_INT(a->ret.fromX), FX_INT(ox), k) >> 16;
+            int cy = fx_lerp(FX_INT(a->ret.fromY), FX_INT(oy), k) >> 16;
+            int cell = (int)(((int64_t)(TRAY_CELL - AIM_CELL) * k) >> 16) + AIM_CELL;
+            if (cell < 2) cell = 2;
+            *retR = rect_make(cx - (sh->w * cell) / 2 - 2,
+                              cy - (sh->h * cell) / 2 - 2,
+                              sh->w * cell + 4, sh->h * cell + 4);
+        }
+    }
+
+    *dragR = rect_invalid();
+    if (a->drag.active) {
+        int si = a->g.slots[a->drag.slot];
+        if (si >= 0) {
+            const Shape *sh = &g_shapes[si];
+            fx_t k = ease_out_back(a->drag.grabT);
+            int cell = (int)(((int64_t)(AIM_CELL - TRAY_CELL) * k) >> 16) + TRAY_CELL;
+            if (cell < 2) cell = 2;
+            int cx = (a->drag.sx >> 16) - (sh->w * cell) / 2;
+            int lift = fx_mul(FX_INT(DRAG_LIFT), k) >> 16;
+            int cy = (a->drag.sy >> 16) - lift - (sh->h * cell) / 2;
+            *dragR = rect_make(cx - 2, cy - 2, sh->w * cell + 6,
+                               sh->h * cell + 8);
+        }
+    }
+}
+
+static bool s_botPlayActive;
+static bool s_botPrevFullAim;
+static uint64_t s_botPrevAimCells;
+static DirtyRect s_botPrevTray[NUM_SLOTS];
+static DirtyRect s_botPrevRet;
+static DirtyRect s_botPrevDrag;
+static int s_botPrevSel;
+
+static void bot_draw_gameover_ui(App *a, u16 *fb)
+{
+    // Blur dissolve is driven by render_frame(); draw the bottom UI only once
+    // the background has fully blurred (and only when its stage changes).
+    if (a->overT < OVER_FADE_TIME)
+        return;
+
+    if (a->overT > FX(1.4f)) {
+        if (s_overBotStage < 2) {
+            if (s_overBotStage == 1) {
+                // Erase the "NONE OF YOUR PIECES FIT" line from the backdrop.
+                restore_tpl_rect(fb, s_overBotTgt, 0, 82, BOT_W, 24);
+            }
+            draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
+                          "PLAY AGAIN", "A", true);
+            text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,
+                     BB_FONT_SMALL, s_p_hint, 1);
+            s_overBotStage = 2;
+        }
+    } else if (s_overBotStage == 0) {
+        text_bot(fb, "NONE OF YOUR PIECES FIT", BOT_W / 2, 86,
+                 BB_FONT_SMALL, s_p_muted, 1);
+        s_overBotStage = 1;
+    }
+}
+
+static void bot_draw_backdrop(u16 *fb)
+{
+    // Plain vertical gradient used by title/pause screens (the play template
+    // additionally contains the baked aim grid and tray slots).
+    for (int y = 0; y < BOT_H; y++) {
+        int t = (y * 255) / (BOT_H - 1);
+        u16 c = rgb555(mix_ch(11, 18, t), mix_ch(15, 25, t),
+                       mix_ch(40, 64, t));
+        hspan16(fb, 0, BOT_W, y, c, 32);
+    }
+}
+
 static void draw_bottom(App *a, u16 *fb)
 {
-    memcpy(fb, s_botTemplate, sizeof(s_botTemplate));
+    if (a->state == ST_OVER) {
+        s_botPlayActive = false;
+        bot_draw_gameover_ui(a, fb);
+        return;
+    }
+
+    if (a->state == ST_PLAY) {
+        bool fullAim = (a->danger != 0);
+        bool needFull = !s_botPlayActive || fullAim || s_botPrevFullAim;
+        int curSel = (a->cur.active && a->cur.slot >= 0) ? a->cur.slot : -1;
+
+        if (needFull) {
+            dmaCopyWords(0, s_botTemplate, fb, sizeof(s_botTemplate));
+        } else {
+            uint64_t pm = s_botPrevAimCells;
+            while (pm) {
+                int bit = 0;
+                uint64_t t = pm;
+                while (!(t & 1)) { t >>= 1; bit++; }
+                pm &= pm - 1;
+                int cx = bit % BOARD_W;
+                int cy = bit / BOARD_W;
+                restore_tpl_rect(fb, s_botTemplate,
+                                 AIM_X + cx * AIM_CELL - 1,
+                                 AIM_Y + cy * AIM_CELL - 1,
+                                 AIM_CELL + 2, AIM_CELL + 2);
+            }
+            for (int i = 0; i < NUM_SLOTS; i++) {
+                if (s_botPrevTray[i].valid)
+                    restore_tpl_rect(fb, s_botTemplate, s_botPrevTray[i].x,
+                                     s_botPrevTray[i].y, s_botPrevTray[i].w,
+                                     s_botPrevTray[i].h);
+            }
+            if (s_botPrevRet.valid)
+                restore_tpl_rect(fb, s_botTemplate, s_botPrevRet.x,
+                                 s_botPrevRet.y, s_botPrevRet.w,
+                                 s_botPrevRet.h);
+            if (s_botPrevDrag.valid)
+                restore_tpl_rect(fb, s_botTemplate, s_botPrevDrag.x,
+                                 s_botPrevDrag.y, s_botPrevDrag.w,
+                                 s_botPrevDrag.h);
+            if (s_botPrevSel >= 0 && s_botPrevSel != curSel) {
+                int ox, oy;
+                slot_center(s_botPrevSel, &ox, &oy);
+                restore_tpl_rect(fb, s_botTemplate, ox - SLOT_W / 2 + 4,
+                                 TRAY_Y, SLOT_W - 8, BOT_H - TRAY_Y - 4);
+            }
+        }
+
+        bot_draw_play(a, fb);
+
+        s_botPrevAimCells = bot_aim_cells(a);
+        bot_piece_rects(a, s_botPrevTray, &s_botPrevRet, &s_botPrevDrag);
+        s_botPrevSel = curSel;
+        s_botPrevFullAim = fullAim;
+        s_botPlayActive = true;
+        return;
+    }
+
+    s_botPlayActive = false;
+    bot_draw_backdrop(fb);
 
     if (a->state == ST_TITLE) {
         // Launch screen: only a centred "TOUCH TO PLAY" prompt.
@@ -1392,34 +1992,60 @@ static void draw_bottom(App *a, u16 *fb)
         return;
     }
 
-    if (a->state == ST_OVER) {
-        if (a->overT > FX(1.4f)) {
-            draw_button16(fb, BTN_OVER_X, BTN_OVER_Y, BTN_OVER_W, BTN_OVER_H,
-                          "PLAY AGAIN", "A", true);
-            text_bot(fb, "START: QUIT TO LOADER", BOT_W / 2, 154,
-                     BB_FONT_SMALL, s_p_hint, 1);
-        } else {
-            text_bot(fb, "NONE OF YOUR PIECES FIT", BOT_W / 2, 86,
-                     BB_FONT_SMALL, s_p_muted, 1);
-        }
-        return;
-    }
-
     bot_draw_play(a, fb);
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+static bool s_inGameOver;
+
+// Called once on the first ST_OVER frame: render the final gameplay frame for
+// both screens into the canvases, build blurred+darkened targets, and reset
+// the dissolve animation.
+static void over_begin(App *a)
+{
+    AppState savedState = a->state;
+    bool savedGhost = a->ghost.show;
+    bool savedInBounds = a->ghost.inBounds;
+    bool savedDrag = a->drag.active;
+    bool savedRet = a->ret.active;
+
+    a->ghost.show = false;
+    a->ghost.inBounds = false;
+    a->drag.active = false;
+    a->ret.active = false;
+    a->state = ST_PLAY;
+    draw_top(a, s_topCanvas);
+    draw_bottom(a, s_botCanvas);
+    a->state = savedState;
+    a->ghost.show = savedGhost;
+    a->ghost.inBounds = savedInBounds;
+    a->drag.active = savedDrag;
+    a->ret.active = savedRet;
+
+    s_topPlayActive = false;
+    s_botPlayActive = false;
+
+    int dark = alpha255_to_32(175);
+    over_blur_target(s_topCanvas, s_overTopTgt, dark);
+    over_blur_target(s_botCanvas, s_overBotTgt, dark);
+
+    s_overReveal = 0;
+    s_overTopStage = 0;
+    s_overBotStage = 0;
+    s_overDrawnScore = 0xFFFFFFFFu;
+}
+
 void render_init(void)
 {
     sine_init();
+    over_init_pattern();
     bot_colors_init();
+    deco_init();
+    fx_reset();
     top_template_init();
     bot_template_init();
-
-    fx_reset();
-    deco_init();
 
     // Video mode 5 on both engines: layers 2 and 3 are extended bitmap BGs.
     videoSetMode(MODE_5_2D);
@@ -1441,10 +2067,17 @@ void render_init(void)
     setBackdropColor(rgb555(16, 22, 58));
     setBackdropColorSub(rgb15_pal(11, 15, 40));
 
-    memcpy(s_topBuf[0], s_topTemplate, sizeof(s_topTemplate));
-    memcpy(s_topBuf[1], s_topTemplate, sizeof(s_topTemplate));
+    memcpy(s_topCanvas, s_topTemplate, sizeof(s_topTemplate));
     memcpy(s_botCanvas, s_botTemplate, sizeof(s_botTemplate));
-    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
+    // The two static templates are never modified again, so clean them once
+    // now; every per-frame template copy can then use DMA (channel 0).
+    DC_FlushRange(s_topTemplate, sizeof(s_topTemplate));
+    DC_FlushRange(s_botTemplate, sizeof(s_botTemplate));
+    DC_FlushRange(s_topCanvas, sizeof(s_topCanvas));
+    DC_FlushRange(s_botCanvas, sizeof(s_botCanvas));
+    dmaCopyWords(3, s_topCanvas, s_topBuf[0], sizeof(s_topCanvas));
+    dmaCopyWords(3, s_topCanvas, s_topBuf[1], sizeof(s_topCanvas));
+    dmaCopyWords(3, s_botCanvas, s_botVram, sizeof(s_botCanvas));
 
     s_topFront = 0;
     bgSetMapBase(s_topBg, 0);
@@ -1457,27 +2090,32 @@ void render_exit(void)
 {
     // Nothing owned by the renderer is heap allocated.  Leave the screens in
     // a clean, dark state for the loader.
+    while (dmaBusy(1)) {}
     fill_rect16(s_topBuf[s_topFront], 0, 0, TOP_W, TOP_H, rgb555(0, 0, 0), 32);
     memset(s_botCanvas, 0, sizeof(s_botCanvas));
-    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
+    DC_FlushRange(s_botCanvas, sizeof(s_botCanvas));
+    dmaCopyWords(3, s_botCanvas, s_botVram, sizeof(s_botCanvas));
 }
 
 void render_present(void)
 {
-    // Top screen: flip to the hidden 16bpp buffer.
+    // The async top DMA started in render_frame() must be complete before the
+    // hidden buffer becomes visible.
+    while (dmaBusy(1)) {}
+
+    // Top screen: flip to the freshly written 16bpp buffer.
     s_topFront ^= 1;
     bgSetMapBase(s_topBg, (unsigned int)(s_topFront ? 8 : 0));
 
-    // Bottom screen (single-buffered 16bpp): copy the finished RAM
-    // canvas into VRAM C during VBlank.  This is the only time VRAM C is
-    // written while the sub engine is displaying.
-    memcpy(s_botVram, s_botCanvas, sizeof(s_botCanvas));
+    // Bottom screen (single-buffered 16bpp): DMA the finished RAM canvas into
+    // VRAM C during VBlank.  Blocking until complete keeps the copy inside
+    // VBlank (cache was already flushed at the end of render_frame).
+    dmaCopyWords(3, s_botCanvas, s_botVram, sizeof(s_botCanvas));
 }
 
 void render_frame(App *a)
 {
     fx_tick(FRAME_DT);
-    deco_update(FRAME_DT);
 
     // Work out the line-completion preview once per frame, shared by the top
     // board and the bottom mirror.
@@ -1487,11 +2125,39 @@ void render_frame(App *a)
                                          a->ghost.gx, a->ghost.gy,
                                          s_prevRows, s_prevCols);
 
-    u16 *topBack = s_topBuf[1 - s_topFront];
+    // Game-over blur animation: start the dissolve on the first ST_OVER frame
+    // and reveal newly crossed Bayer levels on both canvases each frame.
+    if (a->state == ST_OVER) {
+        if (!s_inGameOver) {
+            s_inGameOver = true;
+            over_begin(a);
+        }
+        int lvl;
+        if (a->overT >= OVER_FADE_TIME)
+            lvl = 64;
+        else if (a->overT <= 0)
+            lvl = 0;
+        else
+            lvl = (int)(((int64_t)a->overT * 64) / OVER_FADE_TIME);
+        lvl = clamp_i(lvl, 0, 64);
+        while (s_overReveal < lvl) {
+            over_reveal_level(s_topCanvas, s_overTopTgt, s_overReveal);
+            over_reveal_level(s_botCanvas, s_overBotTgt, s_overReveal);
+            s_overReveal++;
+        }
+    } else {
+        s_inGameOver = false;
+    }
 
-    draw_top(a, topBack);
+    // Draw the top into cached RAM, then let DMA copy it into the hidden VRAM
+    // buffer while the CPU draws the bottom canvas.
+    draw_top(a, s_topCanvas);
+    DC_FlushRange(s_topCanvas, sizeof(s_topCanvas));
+    dmaCopyWordsAsynch(1, s_topCanvas, s_topBuf[1 - s_topFront],
+                       sizeof(s_topCanvas));
 
-    // 16bpp bottom drawing happens in the cached main-RAM canvas; it is
-    // copied to VRAM C by render_present() at the next VBlank.
+    // 16bpp bottom drawing also happens in cached RAM.  Flush now so the
+    // VBlank presenter only has to start the DMA transfer.
     draw_bottom(a, s_botCanvas);
+    DC_FlushRange(s_botCanvas, sizeof(s_botCanvas));
 }
