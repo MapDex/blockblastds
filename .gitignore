@@ -1,0 +1,11 @@
+# Build outputs
+/build/
+/compile_commands.json
+*.nds
+
+# Generated test artifacts and logs
+/tests/artifacts/
+
+# Python caches
+__pycache__/
+*.pyc
