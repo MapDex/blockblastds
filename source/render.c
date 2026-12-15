@@ -1169,10 +1169,11 @@ static void top_draw_hud(App *a, u16 *fb)
     // for very long numbers) so the two cards read as a matched pair.
     static const int valueFonts[] = { BB_FONT_BODY, BB_FONT_SMALL };
 
-    // Score ticker.
+    // Score ticker.  The score card is 4 px taller than the best card, so
+    // its value sits 4 px lower to keep the same centred bottom spacing.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->scoreDisp);
     int vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
-    int sy = PANEL_SCORE_Y + (vf == BB_FONT_BODY ? 18 : 20);
+    int sy = PANEL_SCORE_Y + (vf == BB_FONT_BODY ? 22 : 24);
     text_top_shadow(fb, tmp, pcx, sy, vf, white, shadow, 1);
 
     // Best score.  It pulses gold while a new best is being celebrated.
