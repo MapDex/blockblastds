@@ -61,9 +61,9 @@ xdotool mousemove "$(bx 128)" "$(by 60)"
 # but unused DS button wakes the console; then the touch button works.
 xdotool key --delay 100 Down
 sleep 0.40
-shot_emu t04_paused
-xdotool key --delay 100 Down
+xdotool key --delay 100 Down  # wake from manual sleep
 sleep 0.30
+shot_emu t04_paused
 touch_click 128 37          # RESUME (touch)
 sleep 0.6
 shot_emu t05_resumed
@@ -348,11 +348,11 @@ if start_emu >"$ART/emu_popup.log" 2>&1; then
     sleep 0.8
     touch_click 128 96            # start fresh run (popup pref stays from save)
     sleep 0.6
-    xdotool key --delay 100 Down  # lid -> pause
+    xdotool key --delay 100 Down  # lid -> pause / manual sleep
     sleep 0.40
-    shot_emu t08_paused_off
     xdotool key --delay 100 Down  # wake
     sleep 0.30
+    shot_emu t08_paused_off
     touch_click 128 105           # POPUPS pause button (third row)
     sleep 0.5
     shot_emu t09_paused_toggled_on

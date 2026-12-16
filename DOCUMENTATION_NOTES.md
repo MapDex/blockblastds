@@ -296,9 +296,16 @@ normal builds do not require Python or Pillow.
     touch targets.  When a saved run exists, touching `TOUCH TO PLAY` (or
     A/START) continues it, and X starts a fresh run; Restart in the pause
     menu does the same.
-- Lid handling: libnds enters sleep automatically when the lid is closed.  On
-  the frame the lid closes the game clears any drag, switches to the pause
-  screen and flushes the save.
+- Lid handling: libnds's ARM7 input code automatically sleeps the console
+  after the lid has been closed for ~20 frames (via `systemSleep()`), but that
+  can interrupt the ARM9 mid-frame or during a save/DMA operation.  The game
+  disables the automatic path with `disableSleep()` at boot and instead takes
+  manual control: on the `KEY_LID` close edge it clears drag/ghost state,
+  switches play to pause, flushes the save and requests a sleep on the next
+  clean VBlank boundary.  The paused frame is rendered and presented first,
+  and `systemSleep()` is called after `render_present()` so both top async DMA
+  and bottom VBlank DMA have completed.  After wake the loop refreshes the FPS
+  timer window and continues from the pause screen.
 
 ---
 

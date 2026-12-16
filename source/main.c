@@ -615,6 +615,13 @@ int main(int argc, char **argv)
     if (isDSiMode())
         setCpuClock(true);
 
+    // Take manual control of sleep mode. libnds normally lets the ARM7 enter
+    // sleep automatically after the lid has been closed for ~20 frames, which
+    // can interrupt the main thread mid-frame (or during a save/DMA transfer).
+    // We disable that automatic path and call systemSleep() ourselves only at a
+    // clean VBlank boundary after the paused frame has been presented.
+    disableSleep();
+
     memset(&app, 0, sizeof(app));
     app.state = ST_TITLE;
     app.popupsOn = true;
@@ -656,11 +663,24 @@ int main(int argc, char **argv)
     // the first VBlank before doing anything else.
     render_frame(&app);
 
+    bool sleepPending = false;
     while (!app.quit) {
         // Present the previous frame during VBlank, then handle input and
         // draw the next one into the now-hidden buffer.
         swiWaitForVBlank();
         render_present();
+
+        // Enter sleep only here: the paused frame has just been presented and
+        // both the top async DMA and bottom VBlank DMA have finished, so the
+        // hardware is never put to sleep in the middle of a transfer.
+        if (sleepPending) {
+            sleepPending = false;
+            systemSleep();
+            // The RTC/timer state can jump while asleep; restart the FPS
+            // sampling window so the meter doesn't show a bogus reading.
+            fpsLast = (uint16_t)TIMER3_DATA;
+            fpsFrames = 0;
+        }
 
         InputState in;
         input_poll(&in);
@@ -669,15 +689,17 @@ int main(int argc, char **argv)
         if (in.down & KEY_SELECT)
             app.showFps = !app.showFps;
 
-        // Closing the lid enters sleep automatically in libnds.  Pause and
-        // flush the save on the frame the lid closes so nothing is lost.
+        // Lid closed: pause, flush the save, and request sleep on the next
+        // clean VBlank boundary.
         if (in.down & KEY_LID) {
             if (app.state == ST_PLAY) {
                 app.drag.active = false;
+                app.cur.active = false;
                 app.ghost.show = false;
                 app.state = ST_PAUSE;
             }
             save_flush();
+            sleepPending = true;
         }
 
         switch (app.state) {
