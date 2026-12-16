@@ -36,6 +36,7 @@ SIZES = [
     # name, enum, pixel size (em), coverage gain
     ("SMALL", "BB_FONT_SMALL", 12, 1.12),
     ("BODY", "BB_FONT_BODY", 16, 1.06),
+    ("VALUE15", "BB_FONT_VALUE15", 15, 1.07),
     ("MEDIUM", "BB_FONT_MEDIUM", 20, 1.04),
     ("LARGE", "BB_FONT_LARGE", 28, 1.00),
 ]

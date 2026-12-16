@@ -313,7 +313,6 @@ static u16 s_p_tray_inner;
 static u16 s_p_tray_sel_outer;
 static u16 s_p_tray_sel_inner;
 static u16 s_p_tray_sel_line;
-static u16 s_p_white;
 static u16 s_p_muted;
 static u16 s_p_shadow;
 static u16 s_p_hint;
@@ -331,7 +330,6 @@ static void bot_colors_init(void)
     s_p_tray_sel_outer = rgb555(46, 62, 140);
     s_p_tray_sel_inner = rgb555(34, 46, 112);
     s_p_tray_sel_line  = rgb555(210, 220, 250);
-    s_p_white          = rgb555(255, 255, 255);
     s_p_muted          = rgb555(140, 156, 220);
     s_p_shadow         = rgb555(8, 10, 30);
     s_p_hint           = rgb555(120, 134, 200);
@@ -358,14 +356,6 @@ static int bb_text_width(int fid, const char *s)
         w += f->glyphs[c - BB_FONT_FIRST].advance;
     }
     return w;
-}
-
-static int bb_char_advance(int fid, char ch)
-{
-    int c = (unsigned char)ch;
-    if (c < BB_FONT_FIRST || c > BB_FONT_LAST)
-        c = '?';
-    return bb_fonts[fid].glyphs[c - BB_FONT_FIRST].advance;
 }
 
 static inline int bb_center_y(int fid, int top, int h)
@@ -421,6 +411,19 @@ static void text_top(u16 *fb, const char *s, int x, int y, int fid, u16 col, int
 static void text_top_shadow(u16 *fb, const char *s, int x, int y, int fid,
                             u16 col, u16 shadow, int align)
 {
+    text_top(fb, s, x + 1, y + 1, fid, shadow, align);
+    text_top(fb, s, x, y, fid, col, align);
+}
+
+// Soft four-way halo + dark shadow, used by the launch screen's arcade text.
+static void text_top_glow(u16 *fb, const char *s, int x, int y, int fid,
+                          u16 col, u16 glow, u16 shadow, int align)
+{
+    int ga = alpha255_to_32(46);
+    text_top_a(fb, s, x - 1, y, fid, glow, align, ga);
+    text_top_a(fb, s, x + 1, y, fid, glow, align, ga);
+    text_top_a(fb, s, x, y - 1, fid, glow, align, ga);
+    text_top_a(fb, s, x, y + 1, fid, glow, align, ga);
     text_top(fb, s, x + 1, y + 1, fid, shadow, align);
     text_top(fb, s, x, y, fid, col, align);
 }
@@ -1452,6 +1455,29 @@ static void top_draw_board(App *a, u16 *fb)
     top_draw_ghost_dying(a, fb, bx, by, emptyCell);
 }
 
+// Score/BEST value fonts: 16 px normally, 15 px once the number reaches 10k
+// (one pixel smaller), with 12 px as the overflow fallback for very long
+// numbers so they still fit inside the card.
+static int hud_value_font(uint32_t value, const char *txt)
+{
+    static const int normalFonts[] = { BB_FONT_BODY, BB_FONT_SMALL };
+    static const int bigFonts[] = { BB_FONT_VALUE15, BB_FONT_SMALL };
+    if (value >= 10000u)
+        return fit_font(txt, PANEL_W - 10, bigFonts, 2);
+    return fit_font(txt, PANEL_W - 10, normalFonts, 2);
+}
+
+// Keep the numeric baseline aligned with the 16 px font: the smaller fonts
+// are nudged down by the amount their line height shrank.
+static int hud_value_y_offset(int font, int bodyOffset)
+{
+    if (font == BB_FONT_VALUE15)
+        return bodyOffset + 1;
+    if (font == BB_FONT_SMALL)
+        return bodyOffset + 2;
+    return bodyOffset;
+}
+
 static void top_draw_hud(App *a, u16 *fb)
 {
     char tmp[32];
@@ -1461,22 +1487,18 @@ static void top_draw_hud(App *a, u16 *fb)
     u16 muted = rgb555(140, 156, 220);
     u16 yellow = rgb555(250, 214, 92);
 
-    // Score and best use the same 16 px value size (auto-shrinking to 12 px
-    // for very long numbers) so the two cards read as a matched pair.
-    static const int valueFonts[] = { BB_FONT_BODY, BB_FONT_SMALL };
-
     // Score ticker.  The score card is 4 px taller than the best card, so
     // its value sits 4 px lower to keep the same centred bottom spacing.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->scoreDisp);
-    int vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
-    int sy = PANEL_SCORE_Y + (vf == BB_FONT_BODY ? 22 : 24);
+    int vf = hud_value_font(a->scoreDisp, tmp);
+    int sy = PANEL_SCORE_Y + hud_value_y_offset(vf, 22);
     text_top_shadow(fb, tmp, pcx, sy, vf, white, shadow, 1);
 
     // Best score.  It pulses gold while a new best is being celebrated.
     // Nudge it slightly down from the original position, 2 px above score.
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)a->g.best);
-    vf = fit_font(tmp, PANEL_W - 10, valueFonts, 2);
-    sy = PANEL_BEST_Y + (vf == BB_FONT_BODY ? 20 : 22);
+    vf = hud_value_font(a->g.best, tmp);
+    sy = PANEL_BEST_Y + hud_value_y_offset(vf, 20);
     u16 bestCol = yellow;
     if (a->newBest) {
         fx_t p = sin_clock(a->time, FX(1.592f), 0);       // sin(time*10)
@@ -1509,50 +1531,167 @@ static void top_draw_hud(App *a, u16 *fb)
     text_top_shadow(fb, tmp, pcx, PANEL_COMBO_Y + 20, BB_FONT_BODY, comboCol, shadow, 1);
 }
 
+// ---------------------------------------------------------------------------
+// Launch-screen pixel logo (prototype arcade treatment)
+// Each glyph is a chunky 6x10 bitmap with rounded 2-cell strokes; every cell
+// becomes a 3 px colour-gradient block with a dark outline and a soft colour
+// glow behind it.
+// ---------------------------------------------------------------------------
+static const uint8_t s_titleLogoBits[10][10] = {
+    { 0x1E, 0x3F, 0x33, 0x33, 0x3E, 0x3E, 0x33, 0x33, 0x3F, 0x1E }, // B
+    { 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3F, 0x1E }, // L
+    { 0x1E, 0x3F, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3F, 0x1E }, // O
+    { 0x1E, 0x3F, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3F, 0x1E }, // C
+    { 0x33, 0x36, 0x3C, 0x3C, 0x38, 0x38, 0x3C, 0x3C, 0x36, 0x33 }, // K
+    { 0x1E, 0x3F, 0x33, 0x33, 0x3E, 0x3E, 0x33, 0x33, 0x3F, 0x1E }, // B
+    { 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3F, 0x1E }, // L
+    { 0x1E, 0x3F, 0x33, 0x33, 0x3F, 0x3F, 0x33, 0x33, 0x33, 0x33 }, // A
+    { 0x1E, 0x3F, 0x30, 0x30, 0x3E, 0x1F, 0x03, 0x03, 0x3F, 0x1E }, // S
+    { 0x1E, 0x3F, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C }, // T
+};
+
+static const uint8_t s_titleLogoHi[10][3] = {
+    { 255, 224, 82 }, { 255, 226, 86 }, { 130, 255, 112 },
+    {  96, 246, 255 }, {  90, 198, 255 }, { 226, 130, 255 },
+    { 255, 124, 206 }, { 255, 118, 88 }, { 255, 204, 72 },
+    { 255, 238, 88 },
+};
+
+static const uint8_t s_titleLogoLo[10][3] = {
+    { 255, 128, 20 }, { 255, 158, 28 }, {  28, 190, 86 },
+    {  22, 158, 236 }, {  26, 104, 242 }, { 138, 72, 238 },
+    { 240, 50, 126 }, { 236, 38, 62 }, { 255, 96, 24 },
+    { 255, 184, 28 },
+};
+
+static void top_draw_title_logo(u16 *fb, fx_t time)
+{
+    enum { LOGO_CELL = 3, LOGO_GAP = 4, WORD_GAP = 16,
+           GLYPH_W = 18, GLYPH_H = 30 };
+    const int wordW = 5 * GLYPH_W + 4 * LOGO_GAP;
+    const int totalW = wordW * 2 + WORD_GAP;
+    const int x0 = (TOP_W - totalW) / 2;
+    const int y0 = 22;
+
+    fx_t pulse = FX(0.5f) + fx_mul(FX(0.5f), sin_clock(time, FX(0.35f), 0));
+    int glowA = 1 + fx_to_int(pulse * 2);       // 1..3, gentle breathing halo
+    u16 outline = rgb555(3, 5, 18);
+
+    // Soft glow pass.
+    for (int i = 0; i < 10; i++) {
+        int lx = (i < 5) ? x0 + i * (GLYPH_W + LOGO_GAP)
+                         : x0 + wordW + WORD_GAP +
+                           (i - 5) * (GLYPH_W + LOGO_GAP);
+        int gr = (s_titleLogoHi[i][0] + s_titleLogoLo[i][0]) / 2;
+        int gg = (s_titleLogoHi[i][1] + s_titleLogoLo[i][1]) / 2;
+        int gb = (s_titleLogoHi[i][2] + s_titleLogoLo[i][2]) / 2;
+        u16 glowCol = rgb555(gr, gg, gb);
+        for (int r = 0; r < 10; r++) {
+            uint8_t bits = s_titleLogoBits[i][r];
+            for (int c = 0; c < 6; c++) {
+                if (!(bits & (1 << (5 - c))))
+                    continue;
+                fill_rect16(fb, lx + c * LOGO_CELL - 2,
+                            y0 + r * LOGO_CELL - 2,
+                            LOGO_CELL + 4, LOGO_CELL + 4, glowCol, glowA);
+            }
+        }
+    }
+
+    // Dark outline pass around the union of each letter's cells.
+    for (int i = 0; i < 10; i++) {
+        int lx = (i < 5) ? x0 + i * (GLYPH_W + LOGO_GAP)
+                         : x0 + wordW + WORD_GAP +
+                           (i - 5) * (GLYPH_W + LOGO_GAP);
+        for (int r = 0; r < 10; r++) {
+            uint8_t bits = s_titleLogoBits[i][r];
+            for (int c = 0; c < 6; c++) {
+                if (!(bits & (1 << (5 - c))))
+                    continue;
+                fill_rect16(fb, lx + c * LOGO_CELL - 1,
+                            y0 + r * LOGO_CELL - 1,
+                            LOGO_CELL + 2, LOGO_CELL + 2, outline, 32);
+            }
+        }
+    }
+
+    // Colour-gradient faces, merging horizontal runs to keep spans wide.
+    for (int i = 0; i < 10; i++) {
+        int lx = (i < 5) ? x0 + i * (GLYPH_W + LOGO_GAP)
+                         : x0 + wordW + WORD_GAP +
+                           (i - 5) * (GLYPH_W + LOGO_GAP);
+        u16 grad[GLYPH_H];
+        for (int k = 0; k < GLYPH_H; k++) {
+            int t = (k * 255) / (GLYPH_H - 1);
+            grad[k] = rgb555(mix_ch(s_titleLogoHi[i][0], s_titleLogoLo[i][0], t),
+                             mix_ch(s_titleLogoHi[i][1], s_titleLogoLo[i][1], t),
+                             mix_ch(s_titleLogoHi[i][2], s_titleLogoLo[i][2], t));
+        }
+        for (int r = 0; r < 10; r++) {
+            uint8_t bits = s_titleLogoBits[i][r];
+            int c = 0;
+            while (c < 6) {
+                if (!(bits & (1 << (5 - c)))) {
+                    c++;
+                    continue;
+                }
+                int c0 = c;
+                while (c < 6 && (bits & (1 << (5 - c))))
+                    c++;
+                int px = lx + c0 * LOGO_CELL;
+                int pw = (c - c0) * LOGO_CELL;
+                for (int py = 0; py < LOGO_CELL; py++) {
+                    int gy = r * LOGO_CELL + py;
+                    hspan16(fb, px, px + pw, y0 + gy, grad[gy], 32);
+                }
+            }
+        }
+    }
+}
+
 static void top_draw_overlays(App *a, u16 *fb)
 {
     char tb[40];
     const int pcx = TOP_W / 2;
     u16 shadow = rgb555(8, 10, 30);
     if (a->state == ST_TITLE) {
-        // The title background is rendered opaque by the fast path in
-        // draw_top(), so no full-screen alpha veil is needed here.
+        // Launch screen prototype: chunky gradient pixel logo, glow, framed
+        // subtitle, gold BEST line and soft lavender credit.
+        top_draw_title_logo(fb, a->time);
 
-        // Big colourful logo; each letter bobs gently.
-        static const char *logo = "BLOCK BLAST";
-        static const int logoCols[11] = {
-            COL_ORANGE, COL_YELLOW, COL_GREEN, COL_CYAN, COL_BLUE,
-            0, COL_PURPLE, COL_PINK, COL_RED, COL_ORANGE, COL_YELLOW
-        };
-        int lw = bb_text_width(BB_FONT_LARGE, logo);
-        int cx = (TOP_W - lw) / 2;
-        for (int i = 0; logo[i]; i++) {
-            if (logo[i] != ' ') {
-                // sin(time*2.4 + i*0.55 rad): 0.382 turns/s, 0.0875 turns/char
-                fx_t bob = sin_clock(a->time, FX(0.382f), FX(0.0875f) * i);
-                int dy = fx_to_int(bob * 10) / 4;        // ~ +-2 px
-                int r, g, b;
-                shade_rgb(logoCols[i], 18, &r, &g, &b);
-                char one[2] = { logo[i], 0 };
-                text_top(fb, one, cx + 2, 34 + dy + 2, BB_FONT_LARGE, shadow, 0);
-                text_top(fb, one, cx, 34 + dy, BB_FONT_LARGE, rgb555(r, g, b), 0);
-            }
-            cx += bb_char_advance(BB_FONT_LARGE, logo[i]);
+        const char *sub = "Nintendo DS Edition";
+        int sw = bb_text_width(BB_FONT_SMALL, sub);
+        const int lineY = 71;
+        u16 lineCore = rgb555(104, 114, 250);
+        u16 lineHi = rgb555(160, 170, 255);
+        int lx0 = 18, lx1 = TOP_W - 18;
+        int lgap = 8;
+        int llx = pcx - sw / 2 - lgap;
+        if (llx > lx0) {
+            fill_rect16(fb, lx0, lineY, llx - lx0, 2, lineCore, 32);
+            fill_rect16(fb, lx0, lineY, llx - lx0, 1, lineHi, 32);
         }
-
-        text_top(fb, "Nintendo DS Edition", pcx, 72, BB_FONT_SMALL,
-                 rgb555(160, 176, 240), 1);
+        int rrx = pcx + sw / 2 + lgap;
+        if (rrx < lx1) {
+            fill_rect16(fb, rrx, lineY, lx1 - rrx, 2, lineCore, 32);
+            fill_rect16(fb, rrx, lineY, lx1 - rrx, 1, lineHi, 32);
+        }
+        text_top_glow(fb, sub, pcx, 64, BB_FONT_SMALL,
+                      rgb555(206, 216, 255), rgb555(72, 86, 242),
+                      rgb555(4, 6, 20), 1);
 
         snprintf(tb, sizeof(tb), "BEST %lu", (unsigned long)a->g.best);
-        text_top_shadow(fb, tb, pcx, 90, BB_FONT_MEDIUM, rgb555(250, 214, 92),
-                        shadow, 1);
+        text_top_glow(fb, tb, pcx, 88, BB_FONT_MEDIUM,
+                      rgb555(255, 218, 68), rgb555(255, 140, 20),
+                      shadow, 1);
 
         if (!a->audioOk)
-            text_top(fb, "AUDIO UNAVAILABLE - RUNNING SILENT", pcx, 124,
+            text_top(fb, "AUDIO UNAVAILABLE - RUNNING SILENT", pcx, 156,
                      BB_FONT_SMALL, rgb555(244, 176, 120), 1);
 
-        text_top(fb, "MADE BY MAPDEX", pcx, 142, BB_FONT_BODY,
-                 rgb555(176, 190, 244), 1);
+        text_top_glow(fb, "MADE BY MAPDEX", pcx, 132, BB_FONT_BODY,
+                      rgb555(190, 202, 250), rgb555(70, 80, 190),
+                      shadow, 1);
         return;
     }
 
@@ -2541,7 +2680,7 @@ static void bot_draw_gameover_ui(App *a, u16 *fb)
 
 static void bot_draw_backdrop(u16 *fb)
 {
-    // Plain vertical gradient used by title/pause screens (the play template
+    // Plain vertical gradient used by pause screens (the play template
     // additionally contains the baked aim grid and tray slots).
     for (int y = 0; y < BOT_H; y++) {
         int t = (y * 255) / (BOT_H - 1);
@@ -2549,6 +2688,65 @@ static void bot_draw_backdrop(u16 *fb)
                        mix_ch(40, 64, t));
         hspan16(fb, 0, BOT_W, y, c, 32);
     }
+}
+
+// Launch-screen backdrop (prototype): deep navy gradient with blocky
+// blue/purple squares tucked around the corners, echoing the top-screen decor.
+static void bot_title_bg(u16 *fb)
+{
+    for (int y = 0; y < BOT_H; y++) {
+        int t = (y * 255) / (BOT_H - 1);
+        u16 c = rgb555(mix_ch(5, 8, t), mix_ch(8, 12, t),
+                       mix_ch(22, 38, t));
+        hspan16(fb, 0, BOT_W, y, c, 32);
+    }
+
+    static const int blocks[][7] = {
+        {  10,  12, 22, 22, 18, 28, 78 },
+        { 210,  -8, 48, 48, 18, 30, 84 },
+        { 224,  46, 20, 20, 38, 24, 68 },
+        { 176,  -4, 22, 22, 38, 24, 68 },
+        {   0, 124, 34, 36, 36, 23, 66 },
+        {   0, 160, 44, 34, 22, 15, 44 },
+        {  42, 150, 42, 42, 18, 28, 78 },
+        {  28, 172, 18, 20, 22, 34, 92 },
+        { 204, 146, 36, 36, 36, 23, 66 },
+        { 238, 120, 18, 30, 18, 28, 78 },
+        { 224,  86, 22, 24, 22, 34, 92 },
+        {  86, 164, 18, 18, 14, 22, 62 },
+        { 118, 174, 14, 14, 38, 24, 68 },
+    };
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        fill_rect16(fb, blocks[i][0], blocks[i][1], blocks[i][2],
+                    blocks[i][3], rgb555(blocks[i][4], blocks[i][5],
+                                         blocks[i][6]), 32);
+    }
+}
+
+static void bot_draw_title_prompt(App *a, u16 *fb)
+{
+    const int pcx = BOT_W / 2;
+    const int lx0 = 22, lx1 = BOT_W - 22;
+    const int lineY[2] = { 76, 112 };
+    for (int i = 0; i < 2; i++) {
+        int y = lineY[i];
+        // Soft coloured bloom around a crisp two-pixel accent line.
+        fill_rect16(fb, lx0, y - 2, lx1 - lx0, 6,
+                    rgb555(70, 80, 230), alpha255_to_32(22));
+        fill_rect16(fb, lx0, y, lx1 - lx0, 2, rgb555(98, 108, 250), 32);
+        fill_rect16(fb, lx0 + 4, y, lx1 - lx0 - 8, 1,
+                    rgb555(166, 174, 255), 32);
+    }
+
+    // Smooth pale lavender/white pulse for the touch prompt.
+    fx_t blink = FX(0.55f) + fx_mul(FX(0.45f), sin_clock(a->time, FX(0.509f), 0));
+    int k = 140 + fx_to_int(blink * 115);
+    int r = 210 + (k * 45) / 255;
+    int g = 220 + (k * 35) / 255;
+    int ty = bb_center_y(BB_FONT_MEDIUM, 0, BOT_H);
+    text_top_glow(fb, "TOUCH TO PLAY", pcx, ty, BB_FONT_MEDIUM,
+                  rgb555(r, g, 255), rgb555(78, 92, 248),
+                  rgb555(4, 6, 20), 1);
 }
 
 static void draw_bottom(App *a, u16 *fb)
@@ -2703,19 +2901,14 @@ static void draw_bottom(App *a, u16 *fb)
     }
 
     s_botPlayActive = false;
-    bot_draw_backdrop(fb);
 
     if (a->state == ST_TITLE) {
-        // Launch screen: only a centred "TOUCH TO PLAY" prompt.
-        fx_t blink = FX(0.6f) + fx_mul(FX(0.4f), sin_clock(a->time, FX(0.509f), 0));
-        int ba = 120 + fx_to_int(blink * 135);
-        u16 col = (ba > 205) ? s_p_white :
-                  (ba > 160 ? s_p_button_txt : s_p_button_hint);
-        int ty = bb_center_y(BB_FONT_MEDIUM, 0, BOT_H);
-        text_bot_shadow(fb, "TOUCH TO PLAY", BOT_W / 2, ty,
-                        BB_FONT_MEDIUM, col, s_p_shadow, 1);
+        bot_title_bg(fb);
+        bot_draw_title_prompt(a, fb);
         return;
     }
+
+    bot_draw_backdrop(fb);
 
     if (a->state == ST_PAUSE) {
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(0), BTN_W, BTN_H, "RESUME", "A", false);

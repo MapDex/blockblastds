@@ -12,8 +12,9 @@
 typedef enum {
     BB_FONT_SMALL = 0,
     BB_FONT_BODY = 1,
-    BB_FONT_MEDIUM = 2,
-    BB_FONT_LARGE = 3
+    BB_FONT_VALUE15 = 2,
+    BB_FONT_MEDIUM = 3,
+    BB_FONT_LARGE = 4
 } BbFontId;
 
 typedef struct {

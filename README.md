@@ -9,10 +9,12 @@ Two 256×192 screens, 60 FPS, smooth UI text, drag-and-drop placement,
 line-clear particles, sound effects, and robust FAT saving on DS SD cards and
 DLDI flashcards.
 
-> **DSi mode recommended:** the game works noticeably better when run in DSi
-> mode, where it requests the 134 MHz ARM9 clock for extra rendering headroom.
-> It still runs in DS mode at 67 MHz, but DSi mode gives the smoothest 60 FPS
-> experience.
+> **DS and DSi both run at 60 FPS.** DSi mode uses the extra DSi power
+> (134 MHz ARM9 clock) for extra rendering headroom and an even smoother,
+> more consistent 60 FPS experience; DS mode still targets and runs at 60 FPS
+> on the standard 67 MHz clock.
+
+![Block Blast DS launch screen](docs/launch.png)
 
 ![Block Blast DS gameplay with a crowded board](docs/screenshot.png)
 
@@ -22,17 +24,24 @@ DLDI flashcards.
   families, 8×8 board, weighted piece generator that favours small pieces on
   crowded boards, combo counter with two-move grace, all-clear bonus, and
   forgiving snap placement.
+- **Launch screen**: custom chunky pixel-art `BLOCK BLAST` logo with
+  per-letter colour gradients, dark outline and breathing glow, a framed
+  `Nintendo DS Edition` subtitle, gold `BEST` line, credit, and a redesigned
+  bottom launch screen with corner blocks, accent lines and a pulsing
+  `TOUCH TO PLAY` prompt.
 - **Top screen (256×192)**: clean 16bpp direct-colour board with no header
   clutter, faint drifting background blocks behind it, score ticker, best
   score, combo counter, particle bursts, score popups, line-clear praise/combo
-  popup texts, danger glow and screen shake.  Popup texts can be toggled
-  on/off in the pause menu (on by default and saved across restarts);
+  popup texts, danger glow and screen shake.  Score and best values switch to
+  a 1 px smaller font at 10,000+ so large numbers stay neat.  Popup texts can
+  be toggled on/off in the pause menu (on by default and saved across
+  restarts);
   particles, cell flashes and screen shake remain active either way.  On game
   over, both screens smoothly dissolve into an animated blurred, darkened
   backdrop so the GAME OVER panel is easy to read.
 - **Bottom touchscreen (256×192, 16bpp)**: direct-colour single buffer with
   smooth alpha-blended text, gradients and shaded blocks, matching the top
-  screen's look.  On the launch screen only a centred `TOUCH TO PLAY`
+  screen's look.  On the launch screen only a centred, framed `TOUCH TO PLAY`
   prompt (the top launch screen has no touch prompt); in play, a mirrored 8×8
   aim grid with ghost preview and line-completion highlights, three-piece
   tray, stylus dragging with a floating piece and invalid-drop return
@@ -178,8 +187,8 @@ background under Xvfb:
    2000-game fuzz run, and a greedy 120-game balance check.
 2. **Silent DeSmuME visual/input tests** - boots the DLDI test ROM under
    `Xvfb`, drives it with `xdotool` and ImageMagick screenshots, and checks:
-   - title renders on both screens, with the launch bottom showing only the
-     centred `TOUCH TO PLAY` prompt;
+   - title renders on both screens, with the launch bottom showing a centred,
+     framed `TOUCH TO PLAY` prompt;
    - touching the title starts the game and shows tray pieces;
    - stylus drag places a piece on the empty board;
    - pause overlay appears;

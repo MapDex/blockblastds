@@ -142,10 +142,12 @@ Key VRAM facts from the Backgrounds tutorial:
   **COMBO**.  There is no header strip or corner label over the board; the
   board itself starts 24 px from the top and is vertically centred with its
   frame.
-- Value sizes: SCORE and BEST both use the same 16 px font (auto-shrinking to
-  12 px for very long values) so their numbers stay inside the cards and read
-  as a matched pair.  COMBO uses the 16 px font so the counter sits
-  comfortably inside its window.
+- Value sizes: SCORE and BEST use the same 16 px font normally, drop to a
+  15 px font (1 px smaller) once the displayed value reaches 10000 (10k), and
+  fall back to 12 px only if the number still would not fit the card.  The
+  smaller fonts are nudged down 1-2 px so the numeric baseline stays aligned
+  and the pair reads consistently.  COMBO uses the 16 px font so the counter
+  sits comfortably inside its window.
 
 ### Bottom screen - 16bpp direct colour, single-buffered
 
@@ -246,12 +248,20 @@ Key VRAM facts from the Backgrounds tutorial:
 ### Text rendering
 
 The UI uses an anti-aliased proportional font baked from **DejaVu Sans Bold**
-(`tools/gen_font.py`) in four pixel sizes:
+(`tools/gen_font.py`) in five pixel sizes:
 
-- 12 px — small labels/hints
-- 16 px - body, buttons, score/best/combo values
+- 12 px - small labels/hints (and overflow fallback for very long score/best values)
+- 15 px - score/best values at 10,000 or more (1 px smaller than the normal value font)
+- 16 px - body, buttons, score/best values below 10,000, combo value
 - 20 px - title-screen best line, centred `TOUCH TO PLAY`
-- 28 px - title-screen logo, popup praise banners (when popups enabled), GAME OVER
+- 28 px - popup praise banners (when popups enabled), GAME OVER, centred PAUSED
+
+The top launch-screen `BLOCK BLAST` logo is not from the font atlas: it is a
+prototype arcade pixel logo drawn from chunky 6x10 bitmap glyphs with rounded
+2-cell strokes, scaled to 3 px cells with per-letter vertical colour gradients,
+a dark outline and a slowly breathing colour glow.  The launch subtitle is framed by two indigo accent
+lines; the bottom launch screen uses a title-only navy backdrop with corner
+blocks, framed accent lines and a smoothly pulsing `TOUCH TO PLAY` prompt.
 
 Both screens now use 16bpp direct colour, so every glyph coverage mask is
 alpha-blended into the bitmap on the top and bottom screens alike.  The bottom
@@ -279,12 +289,13 @@ normal builds do not require Python or Pillow.
   - START: pause / resume.  SELECT: toggle the on-screen FPS meter.
   - L (pause menu) or the POPUPS touch button: toggle popup texts (on by
     default; saved immediately and restored on the next launch).
-  - The launch screen's centred `TOUCH TO PLAY` prompt is the only bottom
-    screen element, and the top launch screen has no second touch prompt
-    (logo, `FOR NINTENDO DS`, best score and `MADE BY MAPDEX` only); pause and
-    game-over buttons are touch targets.  When a saved run exists, touching
-    `TOUCH TO PLAY` (or A/START) continues it, and X starts a fresh run;
-    Restart in the pause menu does the same.
+  - The bottom launch screen shows only the centred `TOUCH TO PLAY` prompt
+    (framed by decorative accent lines and dark corner blocks), and the top
+    launch screen has no second touch prompt (pixel logo, `Nintendo DS
+    Edition`, best score and `MADE BY MAPDEX`); pause and game-over buttons are
+    touch targets.  When a saved run exists, touching `TOUCH TO PLAY` (or
+    A/START) continues it, and X starts a fresh run; Restart in the pause
+    menu does the same.
 - Lid handling: libnds enters sleep automatically when the lid is closed.  On
   the frame the lid closes the game clears any drag, switches to the pause
   screen and flushes the save.
