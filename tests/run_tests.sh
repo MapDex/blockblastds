@@ -75,6 +75,10 @@ sleep 0.30
 touch_click 128 71
 sleep 0.8
 shot_emu t06_restarted
+# Let the idle play screen run on: only the drifting background decor should
+# change (the empty board, cards and HUD are static).
+sleep 2.5
+shot_emu t06b_decor_moved
 stop_emu
 
 python3 - "$ART" <<'PY' >"$ART/visual_check.log" 2>&1
@@ -171,6 +175,35 @@ check("resume returns to the game with the piece still there",
       f"board px={board_colorful(top(resumed))}")
 check("restart clears the board",
       board_colorful(top(restarted)) < 150, f"board colorful px={board_colorful(top(restarted))}")
+
+# Drifting decor regression: over 2.5 s of an idle play screen the exposed
+# background must change (decor moves), while the board frame/cards stay put.
+decor0 = top(load("t06_restarted.png"))
+decor1 = top(load("t06b_decor_moved.png"))
+def in_ui_occluder(px, py):
+    # physical 256x192 coordinates from the 2x screenshot pixels
+    x, y = px // 2, py // 2
+    if 5 <= x < 163 and 17 <= y < 175:            # board frame
+        return True
+    if 168 <= x < 250 and (16 <= y < 64 or 72 <= y < 116 or 124 <= y < 172):
+        return True                                       # HUD cards
+    return False
+p0, p1 = decor0.load(), decor1.load()
+bg_changed = 0
+ui_changed = 0
+for y in range(decor0.height):
+    for x in range(decor0.width):
+        a = p0[x, y]; b = p1[x, y]
+        d = abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+        if d > 6:
+            if in_ui_occluder(x, y):
+                ui_changed += 1
+            else:
+                bg_changed += 1
+check("background decor drifts behind the idle play screen",
+      bg_changed > 200, f"changed background px={bg_changed}")
+check("drifting decor never redraws the board or HUD cards",
+      ui_changed == 0, f"changed occluded px={ui_changed}")
 failed = [n for n, ok, _ in results if not ok]
 sys.exit(1 if failed else 0)
 PY
@@ -268,6 +301,74 @@ else
     cat "$ART/audio_check.log"
 fi
 rm -f "$RAW"
+
+# ---------------------------------------------------------------------------
+# 4. Popup-setting persistence across boot
+# ---------------------------------------------------------------------------
+echo "== Popup setting persistence test =="
+# Boot with a v3 save at the R4 root that has popups OFF (and a known best so
+# we know the file was loaded), start a fresh run, then check the pause menu.
+export SDL_AUDIODRIVER=dummy
+export ALSOFT_DRIVERS=null
+rm -rf "$SDL_DIR"
+mkdir -p "$SDL_DIR"
+python3 - "$SDL_DIR/blockblast_ds.sav" <<'PY'
+import sys, struct, zlib
+payload = struct.pack("<IIIBB2xI64s3hbbI",
+                      0x42423344, 3, 1234, 0, 0, 0,
+                      b"\xff" * 64, -1, -1, -1, 0, 0, 0x1234567)
+data = payload + struct.pack("<I", zlib.crc32(payload) & 0xFFFFFFFF)
+open(sys.argv[1], "wb").write(data)
+PY
+if start_emu >"$ART/emu_popup.log" 2>&1; then
+    sleep 0.8
+    touch_click 128 96            # start fresh run (popup pref stays from save)
+    sleep 0.6
+    xdotool key --delay 100 Down  # lid -> pause
+    sleep 0.40
+    shot_emu t08_paused_off
+    xdotool key --delay 100 Down  # wake
+    sleep 0.30
+    touch_click 128 105           # POPUPS pause button (third row)
+    sleep 0.5
+    shot_emu t09_paused_toggled_on
+    stop_emu
+else
+    fail "emulator failed to start for popup persistence test"
+    cat "$ART/emu_popup.log"
+fi
+python3 - "$ART" <<'PY' >"$ART/popup_check.log" 2>&1
+import sys, os
+from PIL import Image
+art = sys.argv[1]
+def bot(im): return im.crop((0, 384, 512, 768))
+def popup_label(name):
+    im = Image.open(os.path.join(art, name)).convert("RGB")
+    return bot(im).crop((120, 194, 360, 226))
+def diff(a, b):
+    pa, pb = a.load(), b.load()
+    return sum(1 for y in range(a.height) for x in range(a.width)
+               if pa[x, y] != pb[x, y])
+on_ref = popup_label("t04_paused.png")
+off = popup_label("t08_paused_off.png")
+toggled = popup_label("t09_paused_toggled_on.png")
+d_off = diff(off, on_ref)
+d_on = diff(toggled, on_ref)
+print(f"label diff vs ON: loaded-off={d_off} toggled-on={d_on}")
+ok1 = d_off > 2000
+ok2 = d_on <= 40
+print(("PASS" if ok1 else "FAIL") + ": saved POPUPS OFF is restored after boot")
+print(("PASS" if ok2 else "FAIL") + ": POPUPS pause button toggles and persists in-session")
+sys.exit(0 if ok1 and ok2 else 1)
+PY
+if [ $? -eq 0 ]; then
+    pass "popup setting persistence across boot (loaded OFF, toggled ON)"
+    cat "$ART/popup_check.log"
+else
+    fail "popup setting persistence across boot"
+    cat "$ART/popup_check.log"
+fi
+
 echo
 if [ "$FAILS" -eq 0 ]; then
     echo "ALL TESTS PASSED"

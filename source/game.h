@@ -49,6 +49,7 @@ typedef struct {
     int8_t comboGrace;               // non-clearing placements allowed before combo resets
     bool gameOver;
     bool hasSaved;                   // a resumable game existed in the save file
+    bool popupsOn;                   // popup texts setting (persisted in save)
     uint32_t rng;
 } Game;
 

@@ -475,6 +475,10 @@ static void toggle_popups(void)
         fx_popups_clear();
     }
     audio_play(SFX_TICK, app.popupsOn ? 120 : 80, 100);
+    // Persist the popups setting immediately so it survives a restart.
+    app.g.popupsOn = app.popupsOn;
+    save_mark();
+    save_flush();
 }
 
 static void update_pause(const InputState *in)
@@ -622,6 +626,7 @@ int main(int argc, char **argv)
     // and saving is skipped when no writable filesystem is available.
     bool loaded = save_init(&app.g);
     (void)loaded;
+    app.popupsOn = app.g.popupsOn;   // load saved popups setting (default ON)
     app.saveOk = save_available();
     app.saveDirty = false;
     app.savePending = false;

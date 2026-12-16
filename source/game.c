@@ -234,6 +234,7 @@ void game_init(Game *g, uint32_t seed)
     g->rng = seed ? seed : 0x1234567u;
     g->best = 0;
     g->hasSaved = false;
+    g->popupsOn = true;              // popup texts ON by default
     game_new(g);
 }
 
@@ -376,13 +377,14 @@ bool game_place(Game *g, int slot, int gx, int gy, PlaceResult *out)
 // most the last few seconds of play instead of the whole save. A CRC over the
 // payload catches a torn or truncated write rather than trusting the bytes.
 #define SAVE_MAGIC   0x42423344u   // "BB3D"
-#define SAVE_VERSION 2u
+#define SAVE_VERSION 3u
+#define SAVE_V2_VERSION 2u
 #define SAVE_PATH_MAX 320
 
 typedef struct {
     uint32_t magic, version;
     uint32_t best;
-    uint8_t reserved, hasGame; // reserved keeps the v2 layout byte-compatible
+    uint8_t popupsOn, hasGame; // v3 uses the former reserved byte for popups
     uint8_t pad[2];
     uint32_t score;
     int8_t board[BOARD_H][BOARD_W];
@@ -430,7 +432,7 @@ bool game_save(const Game *g, const char *path)
     memset(&b, 0, sizeof(b));
     b.magic = SAVE_MAGIC; b.version = SAVE_VERSION;
     b.best = g->best;
-    b.reserved = 0;
+    b.popupsOn = g->popupsOn ? 1 : 0;
     b.hasGame = (!g->gameOver && (g->score > 0 || game_filled_count(g) > 0)) ? 1 : 0;
     b.score = g->score;
     memcpy(b.board, g->board, sizeof(b.board));
@@ -466,13 +468,17 @@ static bool save_read(const char *path, SaveBlob *out)
     fclose(f);
     if (out->magic != SAVE_MAGIC) return false;
     if (out->version == 1u) return n == SAVE_V1_SIZE;
-    if (out->version != SAVE_VERSION || n != sizeof(*out)) return false;
+    if (out->version != SAVE_VERSION && out->version != SAVE_V2_VERSION)
+        return false;
+    if (n != sizeof(*out)) return false;
     return out->crc == save_crc(out, SAVE_V1_SIZE);
 }
 
 static void save_apply(Game *g, const SaveBlob *b)
 {
     g->best = b->best;
+    // Legacy v1/v2 saves had no popups setting: default to ON.
+    g->popupsOn = (b->version >= SAVE_VERSION) ? (b->popupsOn != 0) : true;
     if (b->rng) g->rng = b->rng;
     g->hasSaved = false;
 

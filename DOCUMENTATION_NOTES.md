@@ -92,15 +92,33 @@ Key VRAM facts from the Backgrounds tutorial:
 - Pixel format is BGR555 with bit 15 set for opaque pixels.  Alpha blending is
   performed by the CPU on 5-bit channels (`blend555()`), keeping the renderer
   self-contained.
-- The static gradient, right-hand panel cards/labels, background decor and the
-  normal zero-danger board frame/empty cells are pre-rendered once into a
-  96 KB RAM template.  Resting placed blocks are **cached on the canvas**:
-  `s_topCellColor[8][8]` records the block colour currently drawn in each
-  cell, and only cells whose block changed (new placement, clear, colour
-  change), cells touched by transient overlays (ghost, line preview, clearing
-  cells, placement pop) or cells intersecting restored effect boxes are
-  restored from the template and redrawn.  Unchanged crowded boards therefore
-  cost no per-block redraws.
+- The static gradient, right-hand panel cards/labels and the normal
+  zero-danger board frame/empty cells are pre-rendered once into a 96 KB clean
+  base template (`s_topBase`), with a second 96 KB working template
+  (`s_topTemplate`) that includes the drifting background decor.  Resting
+  placed blocks are **cached on the canvas**: `s_topCellColor[8][8]` records
+  the block colour currently drawn in each cell, and only cells whose block
+  changed (new placement, clear, colour change), cells touched by transient
+  overlays (ghost, line preview, clearing cells, placement pop) or cells
+  intersecting restored effect boxes are restored from `s_topTemplate` and
+  redrawn.  Because every restore reads the current decorated template,
+  moving decor never leaves holes under restored particles, popups, danger
+  frames or HUD boxes.  Unchanged crowded boards therefore cost no per-block
+  redraws.
+- Background decor animation: the 12 faint ghost blocks drift upward at
+  4..13 px/s (wrapping from top to bottom with a new random x) and are
+  composited into `s_topTemplate` over the clean base, clipped outside the
+  opaque board frame and the three right-hand cards.  Their integer positions
+  only cross a pixel boundary every few frames, so `deco_sync()` tracks the
+  positions baked into the template and only when a block moves does it:
+  restore that block's old/new rectangles from `s_topBase`, recomposite all
+  blocks at their new positions into those small rectangles (preserving
+  overlap order), and (during incremental play) copy the visible old/new
+  strips from `s_topTemplate` onto the live canvas before the frame's normal
+  restores/redraws.  Frames where no block crossed a pixel boundary cost
+  nothing.  Touched template rows are flushed from D-cache because full-screen
+  refreshes DMA `s_topTemplate`; title frames draw the same blocks unclipped
+  over the pre-darkened title gradient.
 - Danger heat no longer erases/redraws the whole board: the template's inner
   board is already the same dark colour, so only the outer frame ring
   (`round_rect_ring16`), the heated empty cells and the halo strips (restored
@@ -161,10 +179,13 @@ Key VRAM facts from the Backgrounds tutorial:
   particle and popup; the next frame restores just those boxes from the
   template before drawing the new positions.  Popup texts — "+N" score
   popups, "NEW BEST!", and the "GREAT!" / "AMAZING!" / "UNSTOPPABLE!" /
-  "ALL CLEAR!" / "COMBO X" praise banners — are a toggleable feature, ON by
+  "ALL CLEAR!" / "COMBO X" praise banners - are a toggleable feature, ON by
   default.  In the pause menu, L or the `POPUPS: ON/OFF` touch button toggles
   them; turning them off clears active popup/praise text without touching
-  particles, cell flashes, sounds or screen shake.  Dying cells and line
+  particles, cell flashes, sounds or screen shake.  The setting is stored in
+  `Game.popupsOn` and written to the save immediately on toggle, so it is
+  restored on the next boot; first launch and legacy v1/v2 saves default to
+  ON.  Dying cells and line
   previews are part of the dynamic-cell mask.  Screen shake restores the union
   of the previous and current shifted board bounding boxes (including halo
   margin) from the template and redraws the shifted board, and danger heat
@@ -253,7 +274,8 @@ normal builds do not require Python or Pillow.
   - A: place the ghost piece.  B: cancel button-mode selection.
   - L / R (and Y): cycle to the previous / next available tray piece.
   - START: pause / resume.  SELECT: toggle the on-screen FPS meter.
-  - L (pause menu) or the POPUPS touch button: toggle popup texts (on by default).
+  - L (pause menu) or the POPUPS touch button: toggle popup texts (on by
+    default; saved immediately and restored on the next launch).
   - The launch screen's centred `TOUCH TO PLAY` prompt is the only bottom
     screen element, and the top launch screen has no second touch prompt
     (logo, `FOR NINTENDO DS`, best score and `MADE BY MAPDEX` only); pause and
@@ -310,11 +332,16 @@ normal builds do not require Python or Pillow.
 - `save_write()` retries the remaining candidates if a write fails.  Save
   state is kept in `App` (`saveOk`, `savePending`, `saveDirty`, `saveTimer`);
   saving runs silently and never opens a UI card.
-- Serialisation uses the portable `BB3D` version-2 format: payload plus CRC32,
-  written to `save.dat.tmp`, with the live file rotated to `.bak` before the
-  new file becomes live.  Loading validates every field and falls back to
-  `.bak` if the live file is corrupt.  Legacy version-1 saves (no CRC) still
-  load.
+- Serialisation uses the portable `BB3D` version-3 format (still a 100-byte
+  record): payload plus trailing CRC32, written to `save.dat.tmp`, with the
+  live file rotated to `.bak` before the new file becomes live.  Version 3
+  uses the byte reserved in version 2 (`SaveBlob.popupsOn`) for the persistent
+  popups ON/OFF setting; version 2 files (reserved byte always 0) and version
+  1 files (no CRC) are still accepted, validating/resolving with popups
+  defaulting to ON.  Loading validates every field and falls back to `.bak` if
+  the live file is corrupt.  Toggling popups in the pause menu updates
+  `app.popupsOn`/`app.g.popupsOn` and calls `save_mark()` + `save_flush()`
+  immediately so the preference survives even without another gameplay save.
 - Autosave batches changes for 6 seconds (360 frames), skips writes mid-drag,
   and flushes immediately on pause, lid close, game over and Save & Quit.
 - Write timing uses `cpuStartTiming(0)` / `cpuEndTiming()` and is stored in
@@ -337,9 +364,10 @@ normal builds do not require Python or Pillow.
 - Build outputs are `BlockBlastDS.nds` (plus `build/BlockBlastDS.elf`, `.map`,
   and the generated soundbank).  The ROM is a standard Nintendo DS image that
   boots on DS hardware, flashcarts, and DeSmuME.
-- The current ELF is about 314 KB text/data with about 709 KB static BSS
+- The current ELF is about 314 KB text/data with about 792 KB static BSS
   (including the three 96 KB game-over blur buffers, the two 96 KB screen RAM
-  canvases and their templates).  It fits comfortably under the 4 MB DS limit.
+  canvases, the top base/working templates and the bottom template).  It fits
+  comfortably under the 4 MB DS limit.
 - Parallel-make race fix: the stock makefile lets `audio.c` start as soon as
   `soundbank.h` exists, while `soundbank_bin.h` is emitted by the
   `soundbank.c.o` recipe.  The Makefile adds an explicit dependency from
@@ -375,20 +403,30 @@ tests/run_tests.sh    # host rules tests + silent emulator tests
   `SDL_AUDIODRIVER=dummy` (or `disk` for audio capture) and
   `ALSOFT_DRIVERS=null`.  No window or sound device is exposed to the user.
 - `tests/run_tests.sh` automates:
-  1. host logic/fuzz/save-rotation/corruption tests (`tests/logic_test.c`);
+  1. host logic/fuzz/save-rotation/corruption tests plus popup-setting
+     round-trip and legacy v1/v2 default compatibility (`tests/logic_test.c`);
   2. title rendering (including the centred, isolated launch prompt on the
-     bottom screen), touch start, stylus drag placement, pause overlay, resume
-     and restart, using pixel-level checks on captured screenshots;
+     bottom screen), touch start, stylus drag placement, pause overlay, resume,
+     restart, and drifting-decor checks on an idle play screen (exposed
+     background changes, board frame/cards stay identical), using pixel-level
+     checks on captured screenshots;
   3. audio capture: silent title → start SFX → silence → drag SFX burst →
-     silence afterwards.
+     silence afterwards;
+  4. popup persistence across boot: start with a v3 save holding POPUPS OFF,
+     check the pause menu shows OFF, tap the button and verify the ON label
+     matches the default-run pause screenshot.
 - **DeSmuME quirks found locally (not game bugs):**
   - The emulated R4 host-folder DLDI is effectively read-only from the host's
     point of view: `fopen`/`fwrite`/`rename` succeed inside the emulated
     filesystem, but host files are not updated after the emulator exits.  Save
-    serialisation, CRC checking, `.bak` rotation and corruption recovery are
-    therefore verified by host tests; path selection and write success are
-    exercised in the emulator.  Use real DS hardware (or an emulator with a
-    writable SD-card filesystem) for end-to-end save persistence.
+    serialisation, CRC checking, `.bak` rotation, corruption recovery and the
+    popup setting are therefore verified by host tests; the emulator popup
+    boot test places a crafted v3 save at the R4 root (`blockblast_ds.sav`,
+    candidate 3; the emulated nested `data/...` folder did not load in local
+    tests) to verify `save_init()` -> `main()` -> pause UI restoration.
+    Path selection and write success are exercised in the emulator.  Use real
+    DS hardware (or an emulator with a writable SD-card filesystem) for
+    end-to-end save persistence.
   - The `desmume-cli` build in this environment does not follow the stock
     0.9.13 key map despite its version string: several PC keys produce
     unexpected DS button bits (for example `z` produces SELECT and the Down

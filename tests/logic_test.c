@@ -243,9 +243,68 @@ static void test_save_legacy_v1(void)
     game_init(&h, 1);
     CHECK(game_load(&h, path), "legacy v1 save should still load");
     CHECK(h.best == 31337, "legacy best lost: got %u", (unsigned)h.best);
+    CHECK(h.popupsOn, "legacy save without popups setting should default ON");
 
     remove_save_set(path);
     printf("legacy v1 save compatibility OK\n");
+}
+
+static uint32_t test_crc32(const unsigned char *p, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+
+// Version 2 (shipped through v1.4) had no popups field: its reserved byte was
+// always 0.  It is still a 100-byte CRC'd record, and must load with popups
+// defaulting to ON rather than interpreting that reserved 0 as OFF.
+static void test_save_legacy_v2(void)
+{
+    const char *path = "test_legacy_v2.sav";
+    remove_save_set(path);
+
+    Game g, h;
+    game_init(&g, 4242u);
+    g.best = 27182;
+    g.popupsOn = false;              // v3 writes 0 in byte 12, like v2 reserved
+    play_moves(&g, 5);
+    CHECK(game_save(&g, path), "save failed");
+
+    unsigned char buf[512];
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL, "reopen failed");
+    if (!f) return;
+    long size = (long)fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    CHECK(size == 100, "unexpected save size %ld", size);
+    if (size != 100) return;
+
+    buf[4] = 2; buf[5] = 0; buf[6] = 0; buf[7] = 0;      // version = 2
+    uint32_t crc = test_crc32(buf, 96);
+    buf[96] = (unsigned char)(crc & 0xFF);
+    buf[97] = (unsigned char)((crc >> 8) & 0xFF);
+    buf[98] = (unsigned char)((crc >> 16) & 0xFF);
+    buf[99] = (unsigned char)((crc >> 24) & 0xFF);
+    f = fopen(path, "wb");
+    CHECK(f != NULL, "rewrite failed");
+    if (f) { fwrite(buf, 1, 100, f); fclose(f); }
+
+    char bak[512];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    remove(bak);   // force the loader to use the rewritten v2 file
+
+    game_init(&h, 1);
+    CHECK(game_load(&h, path), "legacy v2 save should still load");
+    CHECK(h.best == 27182, "legacy v2 best lost: got %u", (unsigned)h.best);
+    CHECK(h.popupsOn, "legacy v2 save without popups setting should default ON");
+
+    remove_save_set(path);
+    printf("legacy v2 save compatibility OK\n");
 }
 
 // Dropping a piece a little off-target should still land where the player
@@ -315,11 +374,15 @@ static void test_save_load(void)
     remove_save_set(path);
     Game g, h;
     game_init(&g, 1234);
+    CHECK(g.popupsOn, "popups should default ON");
     play_moves(&g, 12);
+    g.popupsOn = false;
     CHECK(game_save(&g, path), "save failed");
     game_init(&h, 1);
+    CHECK(h.popupsOn, "fresh game should default popups ON");
     CHECK(game_load(&h, path), "load failed");
     CHECK(h.best == g.best, "best mismatch");
+    CHECK(!h.popupsOn, "popups OFF setting should persist across load");
     if (!g.gameOver && (g.score > 0 || game_filled_count(&g) > 0)) {
         CHECK(h.hasSaved, "expected resumable save");
         CHECK(memcmp(h.board, g.board, sizeof(g.board)) == 0, "board mismatch");
@@ -327,6 +390,16 @@ static void test_save_load(void)
         CHECK(h.score == g.score, "score mismatch");
         CHECK(h.combo == g.combo, "combo mismatch");
     }
+
+    // Starting a new run keeps the player's popup preference; saving ON must
+    // also overwrite a previously loaded OFF value.
+    game_new(&g);
+    CHECK(!g.popupsOn, "new game should keep popups preference");
+    g.popupsOn = true;
+    h.popupsOn = false;
+    CHECK(game_save(&g, path), "second save failed");
+    CHECK(game_load(&h, path), "second load failed");
+    CHECK(h.popupsOn, "popups ON setting should persist across load");
     remove_save_set(path);
     printf("save/load roundtrip OK\n");
 }
@@ -462,6 +535,7 @@ int main(void)
     test_save_load();
     test_save_corruption();
     test_save_legacy_v1();
+    test_save_legacy_v2();
     fuzz(2000, 0xB10CB1A5u);
     greedy_run(120, 600, 0x5EEDF00Du);
     if (failures) {

@@ -23,9 +23,10 @@ DLDI flashcards.
   crowded boards, combo counter with two-move grace, all-clear bonus, and
   forgiving snap placement.
 - **Top screen (256×192)**: clean 16bpp direct-colour board with no header
-  clutter, score ticker, best score, combo counter, particle bursts, score
-  score popups, line-clear praise/combo popup texts, danger glow and screen
-  shake.  Popup texts can be toggled on/off in the pause menu (on by default);
+  clutter, faint drifting background blocks behind it, score ticker, best
+  score, combo counter, particle bursts, score popups, line-clear praise/combo
+  popup texts, danger glow and screen shake.  Popup texts can be toggled
+  on/off in the pause menu (on by default and saved across restarts);
   particles, cell flashes and screen shake remain active either way.  On game
   over, both screens smoothly dissolve into an animated blurred, darkened
   backdrop so the GAME OVER panel is easy to read.
@@ -37,13 +38,16 @@ DLDI flashcards.
   tray, stylus dragging with a floating piece and invalid-drop return
   animation, and touch buttons for pause and game-over menus.
 - **Dual controls**: full stylus control or full button control.
-- **60 FPS on real hardware**: static backgrounds, empty board/aim-grid cells,
-  tray slots and decor are baked into templates, and gameplay only redraws and
+- **60 FPS on real hardware**: static backgrounds, empty board/aim-grid cells
+  and tray slots are baked into templates, and gameplay only redraws and
   restores dirty regions instead of copying full 96 KB templates every frame.
-  Placed blocks are cached on the canvas so crowded boards do not redraw every
-  block each frame; danger heat updates only the frame ring and empty cells.
-  HUD boxes are only redrawn when their values change.  Line-clear explosions
-  keep the full particle/popup/shake VFX while restoring only previous effect
+  The slowly drifting background blocks are composited into the background
+  template and refreshed only in the small rectangles where a block crosses a
+  pixel boundary, so they keep moving without a full-screen redraw.  Placed
+  blocks are cached on the canvas so crowded boards do not redraw every block
+  each frame; danger heat updates only the frame ring and empty cells.  HUD
+  boxes are only redrawn when their values change.  Line-clear explosions keep
+  the full particle/popup/shake VFX while restoring only previous effect
   bounding boxes instead of recopying the screen.  DSi mode requests the
   134 MHz ARM9 clock for extra headroom; DS mode runs at the standard 67 MHz.
 - **Optional FPS meter**: press **SELECT** at any time to toggle the on-screen
@@ -63,9 +67,11 @@ DLDI flashcards.
   music.  Missing audio resources are handled gracefully: the game builds and
   plays silently.
 - **Persistent FAT saving**: 6-second batched autosave plus immediate flush on
-  pause, lid close, game over and Save & Quit.  CRC32-checked save with `.bak`
-  rotation and legacy v1 compatibility.  Uses the SD card when available, and
-  falls back to DLDI and several candidate paths otherwise.
+  pause, lid close, game over and Save & Quit.  The popups ON/OFF preference
+  is saved immediately when toggled.  CRC32-checked save with `.bak` rotation
+  and legacy v1/v2 compatibility (older saves default popups to ON).  Uses the
+  SD card when available, and falls back to DLDI and several candidate paths
+  otherwise.
 - **No dynamic allocation during gameplay**: all game state, effects, render
   buffers, and font data are statically sized.
 
@@ -83,7 +89,7 @@ DLDI flashcards.
 | SELECT | Toggle the on-screen FPS counter |
 | X (title) | New Game when a saved game exists |
 | X (pause) | Restart |
-| L (pause) | Toggle popup texts (on by default) |
+| L (pause) | Toggle popup texts (on by default; saved across restarts) |
 | Y (pause) | Save & Quit |
 | Touch buttons | Title: Touch to Play; Pause: Resume / Restart / Popups / Save & Quit; Game Over: Play Again |
 
@@ -96,7 +102,7 @@ The floating popup texts are the extra words/numbers that appear over the board 
 - Score popups: `+104`, `+300`, …
 - `NEW BEST!`
 
-They are **ON by default**. You can turn them **OFF** in the Pause menu by pressing **L** or tapping the **`POPUPS: ON/OFF`** button. Turning popups off removes only these text overlays; particles, cell flashes, screen shake, sounds and the COMBO counter card keep working normally.
+They are **ON by default**. You can turn them **OFF** in the Pause menu by pressing **L** or tapping the **`POPUPS: ON/OFF`** button. The choice is saved immediately and restored on the next launch, so popups stay OFF across saves and restarts until you turn them back ON. Turning popups off removes only these text overlays; particles, cell flashes, screen shake, sounds and the COMBO counter card keep working normally. Saves from older versions (v1/v2) have no popup preference and continue to start with popups ON.
 
 ## Scoring
 
@@ -166,10 +172,11 @@ python3 tools/gen_icon.py    # icon.png (standard library only)
 `tests/run_tests.sh` (or `make test`) runs everything silently in the
 background under Xvfb:
 
-1. **Host logic tests** — compiles `source/game.c` with `tests/logic_test.c`
-   and runs unit tests, save round-trip/corruption/`.bak` recovery/legacy v1
-   tests, a 2000-game fuzz run, and a greedy 120-game balance check.
-2. **Silent DeSmuME visual/input tests** — boots the DLDI test ROM under
+1. **Host logic tests** - compiles `source/game.c` with `tests/logic_test.c`
+   and runs unit tests, popup-setting save round-trip tests,
+   save/corruption/`.bak` recovery/legacy v1 and v2 compatibility tests, a
+   2000-game fuzz run, and a greedy 120-game balance check.
+2. **Silent DeSmuME visual/input tests** - boots the DLDI test ROM under
    `Xvfb`, drives it with `xdotool` and ImageMagick screenshots, and checks:
    - title renders on both screens, with the launch bottom showing only the
      centred `TOUCH TO PLAY` prompt;
@@ -177,11 +184,16 @@ background under Xvfb:
    - stylus drag places a piece on the empty board;
    - pause overlay appears;
    - Resume returns to the game with the piece preserved;
-   - Restart clears the board.
-3. **Audio regression** — records the emulator's audio output through SDL's
+   - Restart clears the board;
+   - the background decor drifts on an idle play screen without changing the
+     board frame or HUD cards.
+3. **Audio regression** - records the emulator's audio output through SDL's
    disk driver and checks: the title screen is completely silent (no music),
    the start SFX and pick/place SFX are audible, and **the output returns to
    silence after each effect** (no sustained tone or loud noise).
+4. **Popup preference boot test** - boots with a save containing POPUPS OFF,
+   checks the pause menu restores `POPUPS: OFF`, taps the button, and verifies
+   it switches to the same `POPUPS: ON` label as a default run.
 
 Test tools needed: `gcc`, `desmume-cli`, `Xvfb`, `xdotool`, ImageMagick
 `import`, Python 3 with Pillow.  Logs and screenshots are written to
@@ -214,10 +226,12 @@ Test tools needed: `gcc`, `desmume-cli`, `Xvfb`, `xdotool`, ImageMagick
 2. `<folder containing the ROM>/blockblast_ds.sav`
 3. `<default drive>/blockblast_ds.sav`
 
-The file is a 100-byte little-endian record (`BB3D`, version 2) with a CRC32.
-Writes go to `save.dat.tmp`, the previous live file is rotated to `.bak`, and
-the temp file is renamed into place.  The loader falls back to `.bak` on
-corruption and also accepts version-1 files without the CRC.
+The file is a 100-byte little-endian record (`BB3D`, version 3) with a CRC32.
+Version 3 stores the popups ON/OFF setting in the byte that was reserved in
+version 2.  Writes go to `save.dat.tmp`, the previous live file is rotated to
+`.bak`, and the temp file is renamed into place.  The loader falls back to
+`.bak` on corruption and also accepts version-1 files without the CRC and
+version-2 files (which default popups to ON).
 
 ## Project structure
 

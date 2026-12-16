@@ -33,6 +33,7 @@ static int s_botBg;
 // Pre-rendered static background layers in main RAM.  Copying these with the
 // optimised libnds memcpy() is cheaper than recomputing gradients and card
 // borders on every frame.
+static u16 s_topBase[TOP_PIXELS] __attribute__((aligned(32)));
 static u16 s_topTemplate[TOP_PIXELS] __attribute__((aligned(32)));
 static u16 s_botTemplate[BOT_PIXELS] __attribute__((aligned(32)));
 
@@ -643,6 +644,7 @@ static void fx_tick(fx_t dt)
 typedef struct {
     fx_t x, y, size, speed;
     int col;
+    u16 color;
     int alpha32;
 } Deco;
 
@@ -659,19 +661,242 @@ static void deco_init(void)
         d->speed = FX(4) + fx_mul(fx_rand01(), FX(9));
         d->col = (int)(fx_rand01() % NUM_COLORS);
         d->alpha32 = 2 + (int)(fx_rand01() % 3);          // ~0.06..0.12
+        int r, g, b;
+        shade_rgb(d->col, 10, &r, &g, &b);
+        d->color = rgb555(r, g, b);
     }
 }
 
-static void deco_draw(u16 *fb)
+static void deco_update(fx_t dt)
 {
     for (int i = 0; i < NUM_DECO; i++) {
         Deco *d = &s_deco[i];
-        int r, g, b;
-        shade_rgb(d->col, 10, &r, &g, &b);
-        int x = fx_to_int(d->x);
-        int y = fx_to_int(d->y);
-        int s = fx_to_int(d->size);
-        fill_rect16(fb, x, y, s, s, rgb555(r, g, b), d->alpha32);
+        d->y -= fx_mul(d->speed, dt);
+        if (d->y < -d->size) {
+            d->y = FX_INT(TOP_H) + d->size;
+            d->x = fx_mul(fx_rand01(), FX_INT(TOP_W));
+        }
+    }
+}
+
+// The play/pause template keeps the moving decor only on exposed background:
+// the board frame and the three right-hand cards (opaque UI) occlude it, just
+// as they did when decor was drawn beneath them in the original renderer.
+// Keeping the decorated background in s_topTemplate means every dirty-region
+// restore during play automatically brings back the current decor composite.
+static int deco_obstacle_spans(int y, int out[3][2])
+{
+    int n = 0;
+    if (y >= BOARD_PY - 7 && y < BOARD_PY + BOARD_SZ + 7) {
+        out[n][0] = BOARD_PX - 7;
+        out[n][1] = BOARD_PX + BOARD_SZ + 7;
+        n++;
+    }
+    if (y >= PANEL_SCORE_Y && y < PANEL_SCORE_Y + PANEL_SCORE_H) {
+        out[n][0] = PANEL_X;
+        out[n][1] = PANEL_X + PANEL_W;
+        n++;
+    } else if (y >= PANEL_BEST_Y && y < PANEL_BEST_Y + PANEL_BEST_H) {
+        out[n][0] = PANEL_X;
+        out[n][1] = PANEL_X + PANEL_W;
+        n++;
+    } else if (y >= PANEL_COMBO_Y && y < PANEL_COMBO_Y + PANEL_COMBO_H) {
+        out[n][0] = PANEL_X;
+        out[n][1] = PANEL_X + PANEL_W;
+        n++;
+    }
+    return n;
+}
+
+static int deco_row_visible_spans(int y, int x0, int x1, int out[4][2])
+{
+    int obs[3][2];
+    int n = deco_obstacle_spans(y, obs);
+    int count = 0;
+    int cur = x0;
+    for (int k = 0; k < n && cur < x1; k++) {
+        int sx0 = obs[k][0], sx1 = obs[k][1];
+        if (sx1 <= cur)
+            continue;
+        if (sx0 >= x1)
+            break;
+        if (sx0 > cur) {
+            out[count][0] = cur;
+            out[count][1] = sx0 < x1 ? sx0 : x1;
+            count++;
+        }
+        if (sx1 > cur)
+            cur = sx1;
+    }
+    if (cur < x1) {
+        out[count][0] = cur;
+        out[count][1] = x1;
+        count++;
+    }
+    return count;
+}
+
+// Alpha-blend one decor block clipped to rect [rx,rx+rw)x[ry,ry+rh) and,
+// when clipUi is set, outside the opaque play-screen UI rectangles.
+static void deco_blend_block(u16 *fb, const Deco *d, int x, int y, int s,
+                             int rx, int ry, int rw, int rh, bool clipUi)
+{
+    int y0 = y > ry ? y : ry;
+    int y1 = y + s < ry + rh ? y + s : ry + rh;
+    int x0 = x > rx ? x : rx;
+    int x1 = x + s < rx + rw ? x + s : rx + rw;
+    if (y0 < 0) y0 = 0;
+    if (x0 < 0) x0 = 0;
+    if (y1 > TOP_H) y1 = TOP_H;
+    if (x1 > TOP_W) x1 = TOP_W;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    for (int yy = y0; yy < y1; yy++) {
+        if (!clipUi) {
+            hspan16(fb, x0, x1, yy, d->color, d->alpha32);
+            continue;
+        }
+        int spans[4][2];
+        int n = deco_row_visible_spans(yy, x0, x1, spans);
+        for (int k = 0; k < n; k++)
+            hspan16(fb, spans[k][0], spans[k][1], yy, d->color, d->alpha32);
+    }
+}
+
+// Current decor positions in integer pixels are nearly always unchanged from
+// frame to frame (blocks drift only 4..13 px/s).  Cache the positions baked
+// into s_topTemplate so only the small rectangles of blocks that actually
+// crossed a pixel boundary are recomposited from the clean base.
+static int s_tplDecoX[NUM_DECO], s_tplDecoY[NUM_DECO], s_tplDecoS[NUM_DECO];
+static bool s_tplDecoValid;
+
+static void deco_tpl_recompute_rect(int rx, int ry, int rw, int rh)
+{
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rx + rw > TOP_W) rw = TOP_W - rx;
+    if (ry + rh > TOP_H) rh = TOP_H - ry;
+    if (rw <= 0 || rh <= 0)
+        return;
+
+    for (int yy = 0; yy < rh; yy++) {
+        memcpy(s_topTemplate + (ry + yy) * TOP_STRIDE + rx,
+               s_topBase + (ry + yy) * TOP_STRIDE + rx,
+               (size_t)rw * sizeof(u16));
+    }
+    // Recomposite every block (at its current position) into the region so
+    // overlapping ghost blocks keep the same back-to-front order.
+    for (int i = 0; i < NUM_DECO; i++) {
+        Deco *d = &s_deco[i];
+        deco_blend_block(s_topTemplate, d, fx_to_int(d->x), fx_to_int(d->y),
+                         fx_to_int(d->size), rx, ry, rw, rh, true);
+    }
+    // The template is read by DMA on full-screen refreshes, so write back the
+    // touched cache lines.  CPU restores read through the cache normally.
+    for (int yy = 0; yy < rh; yy++) {
+        DC_FlushRange(s_topTemplate + (ry + yy) * TOP_STRIDE + rx,
+                      (size_t)rw * sizeof(u16));
+    }
+}
+
+static void deco_canvas_copy_visible(u16 *fb, int rx, int ry, int rw, int rh)
+{
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rx + rw > TOP_W) rw = TOP_W - rx;
+    if (ry + rh > TOP_H) rh = TOP_H - ry;
+    if (rw <= 0 || rh <= 0)
+        return;
+
+    for (int yy = ry; yy < ry + rh; yy++) {
+        int spans[4][2];
+        int n = deco_row_visible_spans(yy, rx, rx + rw, spans);
+        for (int k = 0; k < n; k++) {
+            int sx0 = spans[k][0];
+            int len = spans[k][1] - sx0;
+            memcpy(fb + yy * TOP_STRIDE + sx0,
+                   s_topTemplate + yy * TOP_STRIDE + sx0,
+                   (size_t)len * sizeof(u16));
+        }
+    }
+}
+
+// Bring s_topTemplate up to date with the decor positions and, for incremental
+// play frames, copy the changed background pieces onto the live canvas.  Must
+// run before any template restore/draw in draw_top().
+static void deco_sync(u16 *fb, bool updateCanvas)
+{
+    int nx[NUM_DECO], ny[NUM_DECO], ns[NUM_DECO];
+    bool changed[NUM_DECO];
+    bool any = false;
+
+    for (int i = 0; i < NUM_DECO; i++) {
+        nx[i] = fx_to_int(s_deco[i].x);
+        ny[i] = fx_to_int(s_deco[i].y);
+        ns[i] = fx_to_int(s_deco[i].size);
+        changed[i] = !s_tplDecoValid ||
+                     nx[i] != s_tplDecoX[i] || ny[i] != s_tplDecoY[i] ||
+                     ns[i] != s_tplDecoS[i];
+        if (changed[i])
+            any = true;
+    }
+    if (!any)
+        return;
+
+    if (!s_tplDecoValid) {
+        // s_topTemplate starts as a copy of the clean base: composite all
+        // blocks over it once.
+        for (int i = 0; i < NUM_DECO; i++) {
+            deco_blend_block(s_topTemplate, &s_deco[i], nx[i], ny[i], ns[i],
+                             0, 0, TOP_W, TOP_H, true);
+        }
+        DC_FlushRange(s_topTemplate, sizeof(s_topTemplate));
+        for (int i = 0; i < NUM_DECO; i++) {
+            s_tplDecoX[i] = nx[i];
+            s_tplDecoY[i] = ny[i];
+            s_tplDecoS[i] = ns[i];
+        }
+        s_tplDecoValid = true;
+        return;
+    }
+
+    // Recompute each moved block's old and new rectangles from the clean
+    // base using all blocks at their new positions.
+    for (int i = 0; i < NUM_DECO; i++) {
+        if (!changed[i])
+            continue;
+        deco_tpl_recompute_rect(s_tplDecoX[i], s_tplDecoY[i],
+                                s_tplDecoS[i], s_tplDecoS[i]);
+        deco_tpl_recompute_rect(nx[i], ny[i], ns[i], ns[i]);
+    }
+
+    if (updateCanvas && fb != NULL) {
+        for (int i = 0; i < NUM_DECO; i++) {
+            if (!changed[i])
+                continue;
+            deco_canvas_copy_visible(fb, s_tplDecoX[i], s_tplDecoY[i],
+                                     s_tplDecoS[i], s_tplDecoS[i]);
+            deco_canvas_copy_visible(fb, nx[i], ny[i], ns[i], ns[i]);
+        }
+    }
+
+    for (int i = 0; i < NUM_DECO; i++) {
+        s_tplDecoX[i] = nx[i];
+        s_tplDecoY[i] = ny[i];
+        s_tplDecoS[i] = ns[i];
+    }
+}
+
+static void deco_draw_title(u16 *fb)
+{
+    // On the launch screen nothing covers the backdrop, so all decor is drawn
+    // unclipped at full background position behind the title text.
+    for (int i = 0; i < NUM_DECO; i++) {
+        Deco *d = &s_deco[i];
+        fill_rect16(fb, fx_to_int(d->x), fx_to_int(d->y),
+                    fx_to_int(d->size), fx_to_int(d->size),
+                    d->color, d->alpha32);
     }
 }
 
@@ -867,38 +1092,38 @@ static void top_template_init(void)
     for (int y = 0; y < TOP_H; y++) {
         int t = (y * 255) / (TOP_H - 1);
         u16 c = rgb555(mix_ch(16, 24, t), mix_ch(22, 32, t), mix_ch(58, 82, t));
-        hspan16(s_topTemplate, 0, TOP_W, y, c, 32);
+        hspan16(s_topBase, 0, TOP_W, y, c, 32);
     }
 
     // Right-hand panel cards (score, best, combo only).
-    draw_card16(s_topTemplate, PANEL_X, PANEL_SCORE_Y, PANEL_W, PANEL_SCORE_H);
-    draw_card16(s_topTemplate, PANEL_X, PANEL_BEST_Y,  PANEL_W, PANEL_BEST_H);
-    draw_card16(s_topTemplate, PANEL_X, PANEL_COMBO_Y, PANEL_W, PANEL_COMBO_H);
+    draw_card16(s_topBase, PANEL_X, PANEL_SCORE_Y, PANEL_W, PANEL_SCORE_H);
+    draw_card16(s_topBase, PANEL_X, PANEL_BEST_Y,  PANEL_W, PANEL_BEST_H);
+    draw_card16(s_topBase, PANEL_X, PANEL_COMBO_Y, PANEL_W, PANEL_COMBO_H);
 
     const int pcx = PANEL_X + PANEL_W / 2;
     u16 labelCol = rgb555(140, 156, 220);
-    text_top(s_topTemplate, "SCORE", pcx, PANEL_SCORE_Y + 6, BB_FONT_SMALL, labelCol, 1);
-    text_top(s_topTemplate, "BEST",  pcx, PANEL_BEST_Y + 5,  BB_FONT_SMALL, labelCol, 1);
-    text_top(s_topTemplate, "COMBO", pcx, PANEL_COMBO_Y + 5, BB_FONT_SMALL, labelCol, 1);
+    text_top(s_topBase, "SCORE", pcx, PANEL_SCORE_Y + 6, BB_FONT_SMALL, labelCol, 1);
+    text_top(s_topBase, "BEST",  pcx, PANEL_BEST_Y + 5,  BB_FONT_SMALL, labelCol, 1);
+    text_top(s_topBase, "COMBO", pcx, PANEL_COMBO_Y + 5, BB_FONT_SMALL, labelCol, 1);
 
-    // Bake the slowly drifting background decor and the normal zero-danger
-    // board frame/empty cells into the template.  draw_top() then copies this
-    // complete static layer once per frame instead of alpha-blending 12 decor
-    // blocks and filling 64 empty cells every frame.
-    deco_draw(s_topTemplate);
-
-    round_rect16(s_topTemplate, BOARD_PX - 7, BOARD_PY - 7,
+    // Normal zero-danger board frame and empty cells.  The slowly drifting
+    // background decor is NOT baked here: deco_sync() composites it onto
+    // s_topTemplate at the current positions (and refreshes only changed
+    // rectangles) so the ghost blocks keep drifting.
+    round_rect16(s_topBase, BOARD_PX - 7, BOARD_PY - 7,
                  BOARD_SZ + 14, BOARD_SZ + 14, 8, rgb555(30, 40, 96), 32);
-    round_rect16(s_topTemplate, BOARD_PX - 4, BOARD_PY - 4,
+    round_rect16(s_topBase, BOARD_PX - 4, BOARD_PY - 4,
                  BOARD_SZ + 8, BOARD_SZ + 8, 6, rgb555(10, 14, 38), 32);
     u16 emptyCell = rgb555(20, 27, 62);
     for (int y = 0; y < BOARD_H; y++) {
         for (int x = 0; x < BOARD_W; x++) {
-            fill_rect16(s_topTemplate, BOARD_PX + x * CELL + 1,
+            fill_rect16(s_topBase, BOARD_PX + x * CELL + 1,
                         BOARD_PY + y * CELL + 1, CELL - 2, CELL - 2,
                         emptyCell, 32);
         }
     }
+
+    memcpy(s_topTemplate, s_topBase, sizeof(s_topTemplate));
 }
 
 static void bot_template_init(void)
@@ -1742,7 +1967,9 @@ static void draw_top(App *a, u16 *fb)
     if (a->state == ST_TITLE) {
         s_topPlayActive = false;
         s_topPrevFullBoard = false;
+        deco_sync(NULL, false);
         top_title_bg(fb);
+        deco_draw_title(fb);
         top_draw_overlays(a, fb);
         top_draw_particles(fb);
         top_draw_popups(fb, a);
@@ -1755,13 +1982,16 @@ static void draw_top(App *a, u16 *fb)
         // Game-over background blur/dissolve and UI are handled incrementally
         // by render_frame() / top_draw_gameover_ui().
         s_topPlayActive = false;
+        deco_sync(NULL, false);
         top_draw_gameover_ui(a, fb);
         return;
     }
 
     if (a->state != ST_PLAY) {
-        // Pause screen: keep the simple full-template path.
+        // Pause screen: keep the simple full-template path.  The template
+        // already carries the current clipped decor composite.
         s_topPlayActive = false;
+        deco_sync(NULL, false);
         dmaCopyWords(0, s_topTemplate, fb, sizeof(s_topTemplate));
         top_draw_board(a, fb);
         top_draw_hud(a, fb);
@@ -1780,6 +2010,10 @@ static void draw_top(App *a, u16 *fb)
     // are restored and redrawn.  Effects, shake and danger never fall back to
     // a full-screen template copy during play.
     bool needFull = !s_topPlayActive;
+    // Refresh the moving-decor composite before any template restore or copy.
+    // Full refreshes get it via the template copy below; incremental frames
+    // copy only the moved decor rectangles onto the canvas here.
+    deco_sync(fb, !needFull);
     bool shake = (s_shakeX != 0 || s_shakeY != 0);
     bool prevShake = (s_topPrevShakeX != 0 || s_topPrevShakeY != 0);
     bool danger = (a->danger != 0);
@@ -2523,6 +2757,7 @@ void render_init(void)
     deco_init();
     fx_reset();
     top_template_init();
+    deco_sync(NULL, false);         // composite initial decor into the template
     bot_template_init();
 
     // Video mode 5 on both engines: layers 2 and 3 are extended bitmap BGs.
@@ -2547,8 +2782,9 @@ void render_init(void)
 
     memcpy(s_topCanvas, s_topTemplate, sizeof(s_topTemplate));
     memcpy(s_botCanvas, s_botTemplate, sizeof(s_botTemplate));
-    // The two static templates are never modified again, so clean them once
-    // now; every per-frame template copy can then use DMA (channel 0).
+    // s_botTemplate is static; s_topTemplate only changes when decor pixels
+    // move (deco_tpl_recompute_rect flushes those rows).  Clean both here so
+    // every full-screen template copy can use DMA (channel 0).
     DC_FlushRange(s_topTemplate, sizeof(s_topTemplate));
     DC_FlushRange(s_botTemplate, sizeof(s_botTemplate));
     DC_FlushRange(s_topCanvas, sizeof(s_topCanvas));
@@ -2594,6 +2830,7 @@ void render_present(void)
 void render_frame(App *a)
 {
     fx_tick(FRAME_DT);
+    deco_update(FRAME_DT);
 
     // Work out the line-completion preview once per frame, shared by the top
     // board and the bottom mirror.
