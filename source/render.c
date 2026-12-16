@@ -1559,10 +1559,9 @@ static void top_draw_overlays(App *a, u16 *fb)
     if (a->state == ST_PAUSE) {
         fill_rect16(fb, 0, 0, TOP_W, TOP_H, rgb555(8, 10, 30),
                     alpha255_to_32(170));
-        text_top_shadow(fb, "PAUSED", pcx, 44, BB_FONT_LARGE,
+        int py = bb_center_y(BB_FONT_LARGE, 0, TOP_H);
+        text_top_shadow(fb, "PAUSED", pcx, py, BB_FONT_LARGE,
                         rgb555(255, 255, 255), shadow, 1);
-        text_top(fb, "PICK AN OPTION BELOW", pcx, 88, BB_FONT_BODY,
-                 rgb555(176, 190, 244), 1);
         return;
     }
 
@@ -2719,14 +2718,11 @@ static void draw_bottom(App *a, u16 *fb)
     }
 
     if (a->state == ST_PAUSE) {
-        text_bot(fb, "PAUSED", BOT_W / 2, 4, BB_FONT_SMALL, s_p_muted, 1);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(0), BTN_W, BTN_H, "RESUME", "A", false);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(1), BTN_W, BTN_H, "RESTART", "X", false);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(2), BTN_W, BTN_H,
                       a->popupsOn ? "POPUPS: ON" : "POPUPS: OFF", "L", false);
         draw_button16(fb, BTN_X, BTN_PAUSE_Y(3), BTN_W, BTN_H, "SAVE & QUIT", "Y", false);
-        text_bot(fb, "START: RESUME", BOT_W / 2, 168,
-                 BB_FONT_SMALL, s_p_hint, 1);
         return;
     }
 }
