@@ -207,11 +207,11 @@ This is a practical summary of the Nintendo DS/DSi hardware facts, BlocksDS/libn
   - Game over: A or touch PLAY AGAIN starts fresh; START quits to loader.
 - **Lid / sleep mode (important BlocksDS 2.x behaviour)**:
   - By default libnds's ARM7 input helper counts closed-lid frames and calls `systemSleep()` automatically after ~20 frames (`inputSetLidSleepDuration(0)` can suppress it on ARM7; from ARM9 call `disableSleep()` to send `PM_REQ_SLEEP_DISABLE`).
-  - Automatic sleep can fire from the ARM7 VBlank handler while the ARM9 is mid-frame, inside a FAT/SD save, or with DMA active. In this project the reliable fix was to call `disableSleep()` at boot, handle the `KEY_LID` close edge in the main loop (clear input state, switch play → pause, flush save), finish rendering/presenting the paused frame, and then call `systemSleep()` manually at a clean VBlank boundary with no active DMA.
-  - `systemSleep()` is a public libnds function: on ARM9 it sends `PM_REQ_SLEEP` to the ARM7 and waits; the ARM7 mutes sound bias, sets the sleep LED, waits for `IRQ_LID` via `swiSleep()`, then restores interrupts/power/audio/RTC and resyncs the clock. The lid-open interrupt wakes the console.
-  - After wake, restart any free-running timer/FPS sampling window (this game resets the TIMER3 FPS window) and let the loop continue normally.
-  - Emulator note: while a DS emulator is in sleep mode its captured framebuffer may still show the frame from before sleep; wait for wake before pixel-checking the pause screen in automated tests.
-- Emulator key-map quirk (local desmume-cli): Down produced the lid bit, `z` produced SELECT; tests use these quirks, real hardware uses standard `KEY_*` constants.
+  - Automatic sleep can fire from the ARM7 VBlank handler while the ARM9 is mid-frame, inside a FAT/SD save, or with DMA active. Worse, libnds's hardware sleep path (ARM7 `swiSleep()`) has a known DSi long-sleep bug: waking after a long sleep can freeze or show a glitched screen/sound (TWiLight Menu++ replaced libnds sleep with a custom loop for this reason). `systemSleep()` should therefore **not** be used for a robust game sleep mode.
+  - Reliable project pattern: call `disableSleep()` at boot, handle the `KEY_LID` close edge in the main loop (clear input state, switch play → pause, flush save), render/present the paused frame at a clean VBlank boundary, then enter a custom light-sleep loop: cancel/mute SFX, `powerOff(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM)`, and while `keysHeld() & KEY_LID` call `scanKeys()` and `swiWaitForVBlank()` each frame. On lid open, `powerOn(...)`, restore audio, reset timer/FPS windows and continue from the pause screen.
+  - Always call `scanKeys()` inside the sleep wait loop; checking the cached `keysHeld()` without refreshing can leave a stale lid bit and hang forever. `powerOff`/`powerOn` use the same PMIC backlight bits as `systemSetBacklightLevel(PM_BACKLIGHT_OFF)` and work on DS and DSi in both modes (TWiLight Menu++ uses the same calls).
+  - Emulator note: in the local desmume-cli build Down is a **lid toggle** (one tap closes, the next opens), so tests tap it twice with a delay rather than holding it (X key autorepeat would toggle the lid repeatedly). While the custom sleep loop has the backlights off the emulator screenshot is completely black; take the pause screenshot only after the wake tap.
+- Emulator key-map quirk (local desmume-cli): Down is a lid toggle and `z` produces SELECT; tests use these quirks, real hardware uses standard `KEY_*` constants.
 
 ---
 
@@ -303,6 +303,6 @@ This is a practical summary of the Nintendo DS/DSi hardware facts, BlocksDS/libn
 - [ ] Keep generated fonts/audio checked in; regenerate fonts with `tools/gen_font.py` and keep enum/`bb_fonts[]` ordering consistent with bounds checks.
 - [ ] Save format changes need CRC + version/compat handling and backward compatibility with old saves; rotate through `.tmp` -> `.bak` because FAT rename cannot overwrite.
 - [ ] Preserve VFX (particles, flashes, screen shake, sounds) when toggling popup texts; popup toggle only hides floating text/praise.
-- [ ] Use `scanKeys()`/`touchRead()` once per frame in `input_poll()`; for sleep, `disableSleep()` + manual `systemSleep()` after save flush/frame presentation avoids auto-sleep mid-frame/DMA/FAT races.
+- [ ] Use `scanKeys()`/`touchRead()` once per frame in `input_poll()`; for sleep, `disableSleep()` + custom backlight-off lid loop (not libnds `systemSleep()`) avoids auto-sleep mid-frame/DMA/FAT races and the DSi long-sleep freeze bug.
 - [ ] Keep audio optional/silent-capable and guard generated SFX macro collisions.
 - [ ] Add host tests for portable logic/save format + targeted emulator pixel tests for UI regressions; remember emulator inputs/timing quirks.

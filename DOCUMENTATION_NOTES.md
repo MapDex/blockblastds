@@ -296,16 +296,27 @@ normal builds do not require Python or Pillow.
     touch targets.  When a saved run exists, touching `TOUCH TO PLAY` (or
     A/START) continues it, and X starts a fresh run; Restart in the pause
     menu does the same.
-- Lid handling: libnds's ARM7 input code automatically sleeps the console
-  after the lid has been closed for ~20 frames (via `systemSleep()`), but that
-  can interrupt the ARM9 mid-frame or during a save/DMA operation.  The game
-  disables the automatic path with `disableSleep()` at boot and instead takes
-  manual control: on the `KEY_LID` close edge it clears drag/ghost state,
-  switches play to pause, flushes the save and requests a sleep on the next
-  clean VBlank boundary.  The paused frame is rendered and presented first,
-  and `systemSleep()` is called after `render_present()` so both top async DMA
-  and bottom VBlank DMA have completed.  After wake the loop refreshes the FPS
-  timer window and continues from the pause screen.
+- Lid handling: libnds's ARM7 input code automatically enters hardware sleep
+  after the lid has been closed for ~20 frames (via `systemSleep()`), which can
+  interrupt the ARM9 mid-frame or during a save/DMA operation.  In addition,
+  libnds's hardware sleep path (ARM7 `swiSleep()`) has a known long-sleep
+  problem on DSi: waking after a long time asleep can leave the display,
+  sound or IPC in a bad state, producing a freeze or glitched screen/sound
+  (the TWiLight Menu++ project hit the same libnds issue and replaced
+  `systemSleep()` with a custom sleep loop).  This game therefore calls
+  `disableSleep()` at boot and **never calls `systemSleep()`**.  On the
+  `KEY_LID` close edge it clears drag/ghost state, switches play to pause and
+  flushes the save.  The paused frame is rendered and presented on the next
+  clean VBlank; after `render_present()` (when both the top async DMA and the
+  bottom VBlank DMA are idle) the game enters `sleep_wait_lid_open()`: it
+  cancels/mutes Maxmod effects (`audio_suspend()`), switches both backlights
+  off via `powerOff(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM)`, and idles at
+  60 Hz calling `scanKeys()` + `swiWaitForVBlank()` until the lid bit clears.
+  On opening the lid it restores both backlights and audio, refreshes the FPS
+  timer window and continues from the paused screen.  Because the CPUs and
+  hardware are not actually powered down, sleep duration cannot trigger the
+  libnds long-sleep bug; the screen is dark and the console is silent while
+  closed.
 
 ---
 

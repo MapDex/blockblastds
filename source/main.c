@@ -603,6 +603,36 @@ static void update_animations(const InputState *in)
 }
 
 // ---------------------------------------------------------------------------
+// Lid sleep
+// ---------------------------------------------------------------------------
+// Wait for the lid to open with a safe "light sleep": the game is paused, both
+// backlights are switched off, audio is silenced and the CPU simply idles at
+// 60 Hz polling the lid.
+//
+// We deliberately avoid libnds systemSleep() (the hardware ARM7 swiSleep path).
+// On DSi it has a long-standing bug where waking after a long sleep can leave
+// the graphics/audio hardware or IPC in a bad state, which shows up as a
+// freeze or glitched screen/sound.  The TWiLight Menu++ homebrew uses the same
+// custom sleep workaround for the same libnds issue.  Because the hardware is
+// never actually powered down, sleeping for minutes or hours is harmless.
+static void sleep_wait_lid_open(void)
+{
+    audio_suspend();
+    powerOff(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM);
+
+    // Refresh scanKeys() every frame: the lid bit is only cleared in the cached
+    // key state when input is scanned, so testing keysHeld() alone could spin
+    // forever if the lid was opened between scans.
+    do {
+        swiWaitForVBlank();
+        scanKeys();
+    } while (keysHeld() & KEY_LID);
+
+    powerOn(PM_BACKLIGHT_TOP | PM_BACKLIGHT_BOTTOM);
+    audio_resume();
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv)
@@ -616,10 +646,10 @@ int main(int argc, char **argv)
         setCpuClock(true);
 
     // Take manual control of sleep mode. libnds normally lets the ARM7 enter
-    // sleep automatically after the lid has been closed for ~20 frames, which
-    // can interrupt the main thread mid-frame (or during a save/DMA transfer).
-    // We disable that automatic path and call systemSleep() ourselves only at a
-    // clean VBlank boundary after the paused frame has been presented.
+    // hardware sleep automatically after the lid has been closed for ~20
+    // frames, which can interrupt the main thread mid-frame (or during a
+    // save/DMA transfer).  We disable that automatic path and use our own
+    // display-off sleep loop instead (see sleep_wait_lid_open()).
     disableSleep();
 
     memset(&app, 0, sizeof(app));
@@ -671,13 +701,13 @@ int main(int argc, char **argv)
         render_present();
 
         // Enter sleep only here: the paused frame has just been presented and
-        // both the top async DMA and bottom VBlank DMA have finished, so the
-        // hardware is never put to sleep in the middle of a transfer.
+        // both the top async DMA and bottom VBlank DMA have finished, so video
+        // memory is completely idle while the backlights are off.
         if (sleepPending) {
             sleepPending = false;
-            systemSleep();
-            // The RTC/timer state can jump while asleep; restart the FPS
-            // sampling window so the meter doesn't show a bogus reading.
+            sleep_wait_lid_open();
+            // The timer kept running while asleep; restart the FPS sampling
+            // window so the meter doesn't show a bogus reading after waking.
             fpsLast = (uint16_t)TIMER3_DATA;
             fpsFrames = 0;
         }

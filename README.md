@@ -191,7 +191,9 @@ background under Xvfb:
      framed `TOUCH TO PLAY` prompt;
    - touching the title starts the game and shows tray pieces;
    - stylus drag places a piece on the empty board;
-   - pause overlay appears;
+   - closing the lid blanks both screens in the custom sleep loop and opening
+     it returns to the pause menu (safe for long sleeps without libnds
+     hardware sleep);
    - Resume returns to the game with the piece preserved;
    - Restart clears the board;
    - the background decor drifts on an idle play screen without changing the
@@ -222,7 +224,7 @@ Test tools needed: `gcc`, `desmume-cli`, `Xvfb`, `xdotool`, ImageMagick
   hardware (or an emulator with a writable SD filesystem) to verify persistent
   saves end-to-end.
 - The `desmume-cli` build used for testing has a non-standard key map (for
-  example `z` produces SELECT and Down produces the lid bit).  The automated
+  example `z` produces SELECT and Down toggles the lid bit).  The automated
   test uses those quirks plus touchscreen input; on hardware the controls use
   the normal DS buttons described above.
 

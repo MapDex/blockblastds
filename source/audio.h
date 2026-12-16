@@ -26,6 +26,11 @@ void audio_init(void);
 void audio_exit(void);
 bool audio_ok(void);
 
+// Quiet the audio engine while the lid is closed (cancel active effects and
+// mute effect volume) and restore it when the lid opens.
+void audio_suspend(void);
+void audio_resume(void);
+
 // pitchPct: 100 = normal pitch.  volPct: 100 = full effect volume.
 void audio_play(SfxId id, int pitchPct, int volPct);
 

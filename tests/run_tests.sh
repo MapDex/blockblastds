@@ -52,26 +52,26 @@ touch_drag 48 162 128 68
 sleep 0.9
 shot_emu t03_placed
 
-# Down arrow is mapped to the lid input by this desmume-cli build.  The game
-# pauses and flushes its save when the lid closes, so this reaches the real
-# pause menu without depending on emulator key names.
+# Down arrow is mapped to a lid toggle by this desmume-cli build: one tap
+# closes the lid (pause, save flush, backlights off, custom sleep loop) and the
+# next tap opens it again.  The game does not use libnds hardware sleep, so no
+# extra wake key is needed.
 xdotool windowfocus "$EMU_WID" 2>/dev/null || true
 xdotool mousemove "$(bx 128)" "$(by 60)"
-# libnds enters sleep a few frames after the lid bit goes high.  A mapped
-# but unused DS button wakes the console; then the touch button works.
-xdotool key --delay 100 Down
-sleep 0.40
-xdotool key --delay 100 Down  # wake from manual sleep
-sleep 0.30
+xdotool key --delay 100 Down  # lid closed -> pause + custom sleep
+sleep 1.50
+shot_emu t04_asleep
+xdotool key --delay 100 Down  # lid opened -> wake to pause menu
+sleep 0.35
 shot_emu t04_paused
 touch_click 128 37          # RESUME (touch)
 sleep 0.6
 shot_emu t05_resumed
-# Pause again and hit RESTART (second button, centre y=71).
+# Pause again (lid close + open), then hit RESTART (second button, y=71).
 xdotool key --delay 100 Down
-sleep 0.40
+sleep 0.45
 xdotool key --delay 100 Down
-sleep 0.30
+sleep 0.35
 touch_click 128 71
 sleep 0.8
 shot_emu t06_restarted
@@ -131,6 +131,7 @@ def board_colorful(im):
 title = load("t01_title.png")
 play = load("t02_play.png")
 placed = load("t03_placed.png")
+asleep = load("t04_asleep.png")
 paused = load("t04_paused.png")
 resumed = load("t05_resumed.png")
 restarted = load("t06_restarted.png")
@@ -167,6 +168,9 @@ check("empty board before first placement",
       board_colorful(top(play)) < 150, f"board colorful px={board_colorful(top(play))}")
 check("touch drag places a piece on the board",
       board_colorful(top(placed)) > 300, f"board colorful px={board_colorful(top(placed))}")
+check("lid sleep blanks both screens",
+      asleep.getextrema() == ((0, 0), (0, 0), (0, 0)),
+      f"sleep extrema={asleep.getextrema()}")
 check("pause overlay appears",
       bright(top(paused), 210) > bright(top(placed), 210) + 1200,
       f"white paused={bright(top(paused), 210)} play={bright(top(placed), 210)}")
@@ -348,10 +352,10 @@ if start_emu >"$ART/emu_popup.log" 2>&1; then
     sleep 0.8
     touch_click 128 96            # start fresh run (popup pref stays from save)
     sleep 0.6
-    xdotool key --delay 100 Down  # lid -> pause / manual sleep
-    sleep 0.40
-    xdotool key --delay 100 Down  # wake
-    sleep 0.30
+    xdotool key --delay 100 Down  # lid closed -> pause / custom sleep
+    sleep 0.45
+    xdotool key --delay 100 Down  # lid opened -> wake
+    sleep 0.35
     shot_emu t08_paused_off
     touch_click 128 105           # POPUPS pause button (third row)
     sleep 0.5

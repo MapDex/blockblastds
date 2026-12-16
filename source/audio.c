@@ -166,6 +166,29 @@ bool audio_ok(void)
     return s_ok;
 }
 
+void audio_suspend(void)
+{
+#ifdef HAVE_SOUNDBANK
+    if (!s_ok || s_suspended)
+        return;
+    s_suspended = true;
+    // Stop any in-flight effects and mute the Maxmod effect mixer.  No music
+    // is played by this game, so this makes sleep completely silent.
+    mmEffectCancelAll();
+    mmSetEffectsVolume(0);
+#endif
+}
+
+void audio_resume(void)
+{
+#ifdef HAVE_SOUNDBANK
+    if (!s_ok || !s_suspended)
+        return;
+    mmSetEffectsVolume(1024);
+    s_suspended = false;
+#endif
+}
+
 void audio_play(SfxId id, int pitchPct, int volPct)
 {
 #ifdef HAVE_SOUNDBANK
