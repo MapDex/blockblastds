@@ -180,13 +180,37 @@ check("restart clears the board",
 # background must change (decor moves), while the board frame/cards stay put.
 decor0 = top(load("t06_restarted.png"))
 decor1 = top(load("t06b_decor_moved.png"))
+ROUND_INSETS = [
+    (0, 0, 0, 0, 0, 0, 0, 0),
+    (0, 0, 0, 0, 0, 0, 0, 0),
+    (1, 0, 0, 0, 0, 0, 0, 0),
+    (2, 1, 0, 0, 0, 0, 0, 0),
+    (3, 1, 1, 0, 0, 0, 0, 0),
+    (4, 2, 1, 1, 0, 0, 0, 0),
+    (4, 2, 2, 1, 1, 0, 0, 0),
+    (5, 3, 2, 2, 1, 1, 0, 0),
+    (6, 3, 2, 2, 2, 1, 1, 0),
+]
+def in_round_rect(x, y, rx, ry, rw, rh, r):
+    if not (rx <= x < rx + rw and ry <= y < ry + rh):
+        return False
+    r = min(r, rw // 2, rh // 2)
+    yy = y - ry
+    inset = 0
+    if yy < r:
+        inset = ROUND_INSETS[r][yy]
+    elif yy >= rh - r:
+        inset = ROUND_INSETS[r][rh - 1 - yy]
+    return rx + inset <= x < rx + rw - inset
 def in_ui_occluder(px, py):
-    # physical 256x192 coordinates from the 2x screenshot pixels
+    # physical 256x192 coordinates from the 2x screenshot pixels; only the
+    # actual rounded UI shapes are occluders (their corner gaps stay background)
     x, y = px // 2, py // 2
-    if 5 <= x < 163 and 17 <= y < 175:            # board frame
+    if in_round_rect(x, y, 5, 17, 158, 158, 8):   # board frame
         return True
-    if 168 <= x < 250 and (16 <= y < 64 or 72 <= y < 116 or 124 <= y < 172):
-        return True                                       # HUD cards
+    for cy, ch in ((16, 48), (72, 44), (124, 48)):   # HUD cards
+        if in_round_rect(x, y, 168, cy, 82, ch, 7):
+            return True
     return False
 p0, p1 = decor0.load(), decor1.load()
 bg_changed = 0

@@ -107,8 +107,11 @@ Key VRAM facts from the Backgrounds tutorial:
   redraws.
 - Background decor animation: the 12 faint ghost blocks drift upward at
   4..13 px/s (wrapping from top to bottom with a new random x) and are
-  composited into `s_topTemplate` over the clean base, clipped outside the
-  opaque board frame and the three right-hand cards.  Their integer positions
+  composited into `s_topTemplate` over the clean base, clipped against the
+  rounded outlines of the opaque board frame and the three right-hand cards
+  (using the same corner-inset table as `round_rect16`, so blocks continue
+  smoothly through the background corner gaps instead of hitting a rectangular
+  cut-out).  Their integer positions
   only cross a pixel boundary every few frames, so `deco_sync()` tracks the
   positions baked into the template and only when a block moves does it:
   restore that block's old/new rectangles from `s_topBase`, recomposite all

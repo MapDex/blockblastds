@@ -684,25 +684,53 @@ static void deco_update(fx_t dt)
 // as they did when decor was drawn beneath them in the original renderer.
 // Keeping the decorated background in s_topTemplate means every dirty-region
 // restore during play automatically brings back the current decor composite.
+// Occluders follow the rounded outlines actually drawn into the template, not
+// their bounding rectangles, so a block passing a rounded corner is clipped
+// smoothly along the corner arc instead of leaving a rectangular cut-out.
+static bool deco_round_rect_span(int y, int rx, int ry, int rw, int rh, int r,
+                                 int *x0, int *x1)
+{
+    if (y < ry || y >= ry + rh)
+        return false;
+    if (r > rw / 2) r = rw / 2;
+    if (r > rh / 2) r = rh / 2;
+    int yy = y - ry;
+    int inset = 0;
+    if (yy < r)
+        inset = round_inset(r, yy);
+    else if (yy >= rh - r)
+        inset = round_inset(r, rh - 1 - yy);
+    *x0 = rx + inset;
+    *x1 = rx + rw - inset;
+    return *x0 < *x1;
+}
+
 static int deco_obstacle_spans(int y, int out[3][2])
 {
     int n = 0;
-    if (y >= BOARD_PY - 7 && y < BOARD_PY + BOARD_SZ + 7) {
-        out[n][0] = BOARD_PX - 7;
-        out[n][1] = BOARD_PX + BOARD_SZ + 7;
+    int x0, x1;
+    // Board outer rounded frame (round_rect16 radius 8).
+    if (deco_round_rect_span(y, BOARD_PX - 7, BOARD_PY - 7,
+                             BOARD_SZ + 14, BOARD_SZ + 14, 8, &x0, &x1)) {
+        out[n][0] = x0;
+        out[n][1] = x1;
         n++;
     }
-    if (y >= PANEL_SCORE_Y && y < PANEL_SCORE_Y + PANEL_SCORE_H) {
-        out[n][0] = PANEL_X;
-        out[n][1] = PANEL_X + PANEL_W;
+    // Right-hand cards (draw_card16 outer rounded rect radius 7).
+    if (deco_round_rect_span(y, PANEL_X, PANEL_SCORE_Y, PANEL_W,
+                             PANEL_SCORE_H, 7, &x0, &x1)) {
+        out[n][0] = x0;
+        out[n][1] = x1;
         n++;
-    } else if (y >= PANEL_BEST_Y && y < PANEL_BEST_Y + PANEL_BEST_H) {
-        out[n][0] = PANEL_X;
-        out[n][1] = PANEL_X + PANEL_W;
+    } else if (deco_round_rect_span(y, PANEL_X, PANEL_BEST_Y, PANEL_W,
+                                    PANEL_BEST_H, 7, &x0, &x1)) {
+        out[n][0] = x0;
+        out[n][1] = x1;
         n++;
-    } else if (y >= PANEL_COMBO_Y && y < PANEL_COMBO_Y + PANEL_COMBO_H) {
-        out[n][0] = PANEL_X;
-        out[n][1] = PANEL_X + PANEL_W;
+    } else if (deco_round_rect_span(y, PANEL_X, PANEL_COMBO_Y, PANEL_W,
+                                    PANEL_COMBO_H, 7, &x0, &x1)) {
+        out[n][0] = x0;
+        out[n][1] = x1;
         n++;
     }
     return n;
